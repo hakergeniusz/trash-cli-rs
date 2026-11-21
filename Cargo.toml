@@ -1,11 +1,11 @@
 [package]
 name = "trash-cli-rs"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.85.0"
-description = "A cross-platform command-line tool to move files to trash"
+description = "An rm-compatible CLI that trashes files, permanently removing those in /tmp"
 license = "MIT"
-repository = "https://github.com/belingud/trash-cli-rs"
+repository = "https://github.com/hakergeniusz/trash-cli-rs"
 keywords = ["trash", "recycle", "delete", "cli"]
 
 [[bin]]

@@ -1,22 +1,28 @@
-# trash-cli-rs
+# trash-cli-rs (fork)
 
 [中文](./README-zh.md)
 
-A friendly command-line tool to move files to trash/recycle bin, based on the `trash-rs` crate.
-It is designed first for safe trashing, and second for working well with aliases such as `alias rm="trash"`.
+An `rm`-compatible command-line tool: it **moves files to the system trash**
+instead of deleting them, so mistakes are recoverable. The one exception is the
+system temporary directory (`/tmp`): paths there are **permanently deleted by
+default**, because trashing temporary files just fills the trash with data that
+was already disposable.
 
-Just a reminder, new macOS (newer than macOS 14) has built-in trash command.
+This is a fork of [belingud/trash-cli-rs](https://github.com/belingud/trash-cli-rs).
+Upstream deliberately *ignores* `rm` flags; this fork gives them their real
+meaning (force, interactive, verbose, recursive, directory handling, root
+protection) while keeping the "trash by default" safety model.
 
 ## Installation
 
 ```bash
-cargo install trash-cli-rs
+cargo install --git https://github.com/hakergeniusz/trash-cli-rs.git
 ```
 
-Install from source:
+From source:
 
 ```bash
-git clone https://github.com/belingud/trash-cli-rs.git
+git clone https://github.com/hakergeniusz/trash-cli-rs.git
 cd trash-cli-rs
 cargo install --path .
 ```
@@ -24,51 +30,62 @@ cargo install --path .
 ## Usage
 
 ```bash
-trash [rm-compat-options...] <file> [<file> ...]
+trash [OPTION]... <file>...
 trash --help
 trash --version
 ```
 
-## Project Scope
-
-`trash-cli-rs` is not a semantic replacement for `rm`.
-It ignores a documented set of `rm`-style compatibility flags so common alias workflows keep working,
-but it does not implement `rm` semantics such as force-delete behavior, interactive prompts,
-secure overwrite, whiteout recovery, or recursive traversal logic.
-
-The public compatibility contract lives in:
-
-- [docs/rm-option-compatibility.md](docs/rm-option-compatibility.md)
-- [docs/platform-differences.md](docs/platform-differences.md)
-- [docs/release-checklist.md](docs/release-checklist.md)
-
-## Examples
-
 ```bash
-trash file1.txt file2.txt
-trash /path/to/file.txt
-trash -rf build
-trash --force --recursive build
-trash -- -rf
-trash ./-rf
+trash file1.txt file2.txt          # both moved to trash
+trash -rf build                    # directory tree moved to trash
+trash /tmp/scratch.tmp             # permanently deleted
+trash --trash-tmp /tmp/scratch.tmp # trash it instead of deleting it
+trash -- -rf                       # trash a file literally named "-rf"
 ```
 
-## rm Alias Compatibility
+## Options
 
-`trash-cli-rs` is designed to work well with aliases such as `alias rm="trash"`.
-Documented compatibility flags are ignored before operands so the remaining paths are still moved to trash.
-Unknown dashed arguments are treated as literal operands and will fail normally if no such path exists.
-That operand treatment is an intentional long-term compatibility promise, not a temporary behavior.
+| Option | Meaning |
+| ------ | ------- |
+| `-f`, `--force` | Ignore nonexistent operands; never prompt. A later `-i`/`-I` still wins. |
+| `-i` | Prompt before every removal. |
+| `-I` | Prompt once when removing recursively or more than three operands. |
+| `--interactive[=WHEN]` | `never`, `once` (`-I`), or `always` (`-i`). |
+| `-r`, `-R`, `--recursive` | Allow removing directories and their contents. |
+| `-d`, `--dir` | Allow removing empty directories. |
+| `-v`, `--verbose` | Print `trashed '<path>'` or `removed '<path>'` for each operand. |
+| `-x`, `--one-file-system` | Accepted for compatibility; no effect for single paths. |
+| `--preserve-root` | Refuse to remove `/` or the `/tmp` root (default). |
+| `--no-preserve-root` | Allow it. |
+| `--trash-tmp` | **Fork option:** trash files in `/tmp` too instead of deleting them. |
+| `-P` | Accepted no-op for macOS/BSD compatibility. |
+| `-h`, `--help`, `-V`, `--version` | Standard information. |
+| `--` | Treat all remaining arguments as literal file names. |
 
-If you need to trash a file whose name starts with `-`, use an explicit separator or path:
+Unknown dashed arguments are treated as literal operands, so a typo like
+`trash -W file` will not silently ignore `file`. As with `rm`, use `--` or an
+explicit path for names starting with `-`.
+
+## Behavior
+
+The deletion backend is chosen per operand:
+
+- **Outside the temp directory:** `trash::delete` moves the path to the
+  platform trash (FreeDesktop Trash on Linux, Recycle Bin on Windows, Trash on
+  macOS), so it can be restored.
+- **Inside the temp directory:** `remove_file` / `remove_dir_all` unlinks the
+  path immediately. Use `--trash-tmp` to override this per invocation.
+
+Interactive prompts, force, verbose output, and root protection apply to both
+backends. Full details: [docs/rm-option-compatibility.md](docs/rm-option-compatibility.md)
+and [docs/tmp-behavior.md](docs/tmp-behavior.md).
+
+## Development
 
 ```bash
-trash -- -rf
-trash ./-rf
+cargo fmt --all --check
+cargo test
 ```
-
-Quoting `"-rf"` alone is not enough, because the shell removes quotes before passing
-arguments to the program.
 
 ## License
 

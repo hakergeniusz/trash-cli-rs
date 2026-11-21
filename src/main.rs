@@ -1,177 +1,197 @@
+//! An `rm`-compatible CLI that moves files to the trash instead of deleting
+//! them, except for paths under the temporary directory which are deleted
+//! permanently.
+
+mod options;
+mod removal;
+
 use std::env;
+use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process;
 use trash::Error;
 
+use options::{Interactive, Options, ParseResult};
+use removal::{action_for, describe, is_temp_dir_root, normalize, remove_permanently, Action};
+
 const ERROR_PREFIX: &str = "trash";
-const USAGE: &str = "Usage: trash [rm-compat-options...] <file> [<file> ...]";
+const USAGE: &str = "Usage: trash [OPTION]... <file>...";
 const HELP_TEXT: &str = "\
-trash-cli-rs
+trash-cli-rs - rm-compatible safe deletion
 
-Move files and directories to the system trash.
-
-This tool is not a semantic replacement for rm.
-Documented rm-style compatibility flags are ignored for alias compatibility only.
-They do not enable force deletion, interactive prompts, secure erase, or recursive traversal semantics.
+Move FILEs to the system trash instead of deleting them permanently.
+Files under the system temporary directory are deleted permanently by default.
 
 Usage:
-  trash [rm-compat-options...] <file> [<file> ...]
+  trash [OPTION]... <file>...
   trash --help
   trash --version
 
-rm alias compatibility:
-  Supported compatibility flags are ignored before operands.
-  Unknown flags are treated as literal operands.
-  To trash a filename that starts with '-', use:
-    trash -- -rf
-    trash ./-rf
-";
-const RM_COMPAT_SHORT_FLAGS: &[char] = &['d', 'f', 'i', 'I', 'P', 'R', 'r', 'v', 'x'];
-const RM_COMPAT_LONG_FLAGS: &[&str] = &[
-    "--dir",
-    "--force",
-    "--interactive",
-    "--interactive=always",
-    "--interactive=never",
-    "--interactive=once",
-    "--no-preserve-root",
-    "--one-file-system",
-    "--preserve-root",
-    "--preserve-root=all",
-    "--recursive",
-    "--verbose",
-];
+Options:
+  -f, --force           ignore nonexistent files, never prompt (a later -i/-I wins)
+  -i                    prompt before every removal
+  -I                    prompt once before removing recursively or more than 3 files
+      --interactive[=WHEN]  prompt according to WHEN: never, once (-I), or always (-i)
+  -r, -R, --recursive   remove directories and their contents recursively
+  -d, --dir             remove empty directories
+  -v, --verbose         explain what is being done
+  -x, --one-file-system accepted for rm compatibility (no effect for single paths)
+      --preserve-root   do not remove '/' or the temporary directory root (default)
+      --no-preserve-root  allow removing '/' or the temporary directory root
+      --trash-tmp       override the default: trash files in /tmp too
+  -P                    accepted as a no-op for macOS/BSD compatibility
+  -h, --help            display this help and exit
+  -V, --version         output version information and exit
 
-#[derive(Debug, PartialEq, Eq)]
-enum CommandMode {
-    Run,
-    Help,
-    Version,
-}
+  --                    treat all remaining arguments as literal file names
+
+By default this tool is safe: operands outside /tmp are moved to the trash so
+they can be recovered. Operands inside /tmp are removed permanently because
+they are already temporary. Use --trash-tmp to trash them anyway.
+
+To remove a file whose name starts with '-', use '--' or an explicit path:
+  trash -- -rf
+  trash ./-rf
+";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    match command_mode(&args) {
-        CommandMode::Help => {
+    let options = match options::parse(&args) {
+        ParseResult::Help => {
             println!("{HELP_TEXT}");
             return;
         }
-        CommandMode::Version => {
+        ParseResult::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        CommandMode::Run => {}
-    }
+        ParseResult::Run(options) => options,
+    };
 
-    let exit_code = run(&args);
-
+    let exit_code = run(options);
     if exit_code != 0 {
         process::exit(exit_code);
     }
 }
 
-fn run(args: &[String]) -> i32 {
-    let operands = filter_operands(args);
-
-    if operands.is_empty() {
+fn run(options: Options) -> i32 {
+    if options.operands.is_empty() {
         eprintln!("{USAGE}");
         return 1;
     }
 
+    // -I: one confirmation for the whole command, not one per operand.
+    if options.interactive == Interactive::Once && (options.recursive || options.operands.len() > 3)
+    {
+        let count = options.operands.len();
+        let prompt = format!(
+            "{ERROR_PREFIX}: remove {} argument{}? ",
+            count,
+            if count == 1 { "" } else { "s" }
+        );
+        if !confirm(&prompt) {
+            return 0;
+        }
+    }
+
     let mut has_error = false;
 
-    for path in operands {
-        // First check if the file exists
-        if !Path::new(path).exists() {
-            eprintln!("{ERROR_PREFIX}: {path}: {}", missing_path_message());
-            has_error = true;
-            continue;
-        }
-
-        // Try to delete the file
-        match trash::delete(path) {
-            Ok(_) => {
-                // Success - no output as per convention
-            }
-            Err(e) => {
-                let msg = format_error(&e);
-                eprintln!("{ERROR_PREFIX}: {path}: {msg}");
+    for operand in &options.operands {
+        match remove_one(Path::new(operand), &options) {
+            Ok(()) => {}
+            Err(message) => {
+                eprintln!("{ERROR_PREFIX}: {operand}: {message}");
                 has_error = true;
             }
         }
     }
 
-    if has_error {
-        1
-    } else {
-        0
-    }
+    i32::from(has_error)
 }
 
-fn command_mode(args: &[String]) -> CommandMode {
-    for arg in args {
-        match arg.as_str() {
-            "--" => break,
-            "-h" | "--help" => return CommandMode::Help,
-            "-V" | "--version" => return CommandMode::Version,
-            _ => {}
+/// Handle a single operand. `Ok` means removed, skipped or declined; `Err`
+/// carries the message shown after `trash: <operand>:`.
+fn remove_one(path: &Path, options: &Options) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && options.force => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err("No such file or directory".to_string())
         }
-    }
-
-    CommandMode::Run
-}
-
-fn filter_operands(args: &[String]) -> Vec<&str> {
-    let mut operands = Vec::new();
-    let mut parse_compat_flags = true;
-
-    for arg in args {
-        let arg = arg.as_str();
-
-        if parse_compat_flags {
-            if arg == "--" {
-                parse_compat_flags = false;
-                continue;
-            }
-
-            if is_rm_compat_flag(arg) {
-                continue;
-            }
-        }
-
-        operands.push(arg);
-    }
-
-    operands
-}
-
-fn is_rm_compat_flag(arg: &str) -> bool {
-    RM_COMPAT_LONG_FLAGS.contains(&arg) || is_short_rm_compat_cluster(arg)
-}
-
-fn is_short_rm_compat_cluster(arg: &str) -> bool {
-    let Some(flags) = arg.strip_prefix('-') else {
-        return false;
+        Err(err) => return Err(err.to_string()),
     };
 
-    if flags.is_empty() || flags.starts_with('-') {
-        return false;
+    let is_dir = metadata.file_type().is_dir();
+    let is_symlink = metadata.file_type().is_symlink();
+
+    if options.preserve_root {
+        if normalize(path).parent().is_none() {
+            return Err("refusing to remove the root directory".to_string());
+        }
+        if is_temp_dir_root(path) {
+            return Err("refusing to remove the temporary directory".to_string());
+        }
     }
 
-    flags
-        .chars()
-        .all(|flag| RM_COMPAT_SHORT_FLAGS.contains(&flag))
+    if is_dir && !options.recursive && !options.dir {
+        return Err("Is a directory".to_string());
+    }
+    if is_dir && options.dir && !options.recursive {
+        let has_entries = fs::read_dir(path)
+            .map_err(|err| err.to_string())?
+            .next()
+            .is_some();
+        if has_entries {
+            return Err("Directory not empty".to_string());
+        }
+    }
+
+    if options.interactive == Interactive::Always {
+        let prompt = format!(
+            "{ERROR_PREFIX}: remove {} '{}'? ",
+            describe(is_dir, is_symlink),
+            path.display()
+        );
+        if !confirm(&prompt) {
+            return Ok(());
+        }
+    }
+
+    let action = action_for(path, options);
+    match action {
+        Action::Trash => trash::delete(path).map_err(|err| format_error(&err))?,
+        Action::Permanent => remove_permanently(path, is_dir).map_err(|err| err.to_string())?,
+    }
+
+    if options.verbose {
+        match action {
+            Action::Trash => println!("trashed '{}'", path.display()),
+            Action::Permanent => println!("removed '{}'", path.display()),
+        }
+    }
+
+    Ok(())
 }
 
-fn missing_path_message() -> &'static str {
-    "No such file or directory"
+/// GNU rm-style confirmation: only answers starting with `y` or `Y` accept.
+fn confirm(prompt: &str) -> bool {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    let answer = answer.trim_start();
+    answer.starts_with('y') || answer.starts_with('Y')
 }
 
 fn format_error(err: &Error) -> String {
     match err {
-        Error::CouldNotAccess { target: _ } => missing_path_message().to_string(),
-        Error::CanonicalizePath { original: _ } => missing_path_message().to_string(),
+        Error::CouldNotAccess { target: _ } => "No such file or directory".to_string(),
+        Error::CanonicalizePath { original: _ } => "No such file or directory".to_string(),
         Error::Unknown { description } => description.clone(),
         Error::Os { description, .. } => description.clone(),
         #[cfg(all(
@@ -190,81 +210,17 @@ fn format_error(err: &Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_mode, filter_operands, run, CommandMode};
+    use super::{confirm, run};
+    use crate::options::Options;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
+    #[test]
+    fn empty_operands_is_a_usage_error() {
+        assert_eq!(run(Options::default()), 1);
     }
 
     #[test]
-    fn detects_help_before_operands() {
-        let args = args(&["--help"]);
-
-        assert_eq!(command_mode(&args), CommandMode::Help);
-    }
-
-    #[test]
-    fn detects_version_before_operands() {
-        let args = args(&["--version"]);
-
-        assert_eq!(command_mode(&args), CommandMode::Version);
-    }
-
-    #[test]
-    fn treats_help_after_double_dash_as_operand() {
-        let args = args(&["--", "--help"]);
-
-        assert_eq!(command_mode(&args), CommandMode::Run);
-    }
-
-    #[test]
-    fn ignores_supported_short_flag_clusters() {
-        let args = args(&["-rfxP", "file1", "-v", "file2"]);
-
-        assert_eq!(filter_operands(&args), vec!["file1", "file2"]);
-    }
-
-    #[test]
-    fn ignores_supported_long_flags() {
-        let args = args(&[
-            "--force",
-            "--recursive",
-            "--interactive=once",
-            "--preserve-root=all",
-            "file.txt",
-        ]);
-
-        assert_eq!(filter_operands(&args), vec!["file.txt"]);
-    }
-
-    #[test]
-    fn keeps_unknown_dashed_args() {
-        let args = args(&["--bogus", "-W", "--interactive=maybe", "file.txt"]);
-
-        assert_eq!(
-            filter_operands(&args),
-            vec!["--bogus", "-W", "--interactive=maybe", "file.txt"]
-        );
-    }
-
-    #[test]
-    fn treats_args_after_double_dash_as_literal_operands() {
-        let args = args(&["--", "-rf", "--force"]);
-
-        assert_eq!(filter_operands(&args), vec!["-rf", "--force"]);
-    }
-
-    #[test]
-    fn keeps_explicit_paths_for_dash_prefixed_filenames() {
-        let args = args(&["./-rf", "../-f", "/tmp/-v"]);
-
-        assert_eq!(filter_operands(&args), vec!["./-rf", "../-f", "/tmp/-v"]);
-    }
-
-    #[test]
-    fn returns_error_when_only_compat_flags_are_provided() {
-        let args = args(&["-rf", "--force"]);
-
-        assert_eq!(run(&args), 1);
+    fn confirm_accepts_only_y_prefix() {
+        // With an empty/closed stdin, confirm must decline rather than hang.
+        assert!(!confirm("prompt? "));
     }
 }
