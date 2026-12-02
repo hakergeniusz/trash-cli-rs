@@ -2,6 +2,7 @@
 //! them, except for paths under the temporary directory which are deleted
 //! permanently.
 
+mod manage;
 mod options;
 mod removal;
 
@@ -12,7 +13,7 @@ use std::path::Path;
 use std::process;
 use trash::Error;
 
-use options::{Interactive, Options, ParseResult};
+use options::{Interactive, Mode, Options, ParseResult};
 use removal::{action_for, describe, is_temp_dir_root, normalize, remove_permanently, Action};
 
 const ERROR_PREFIX: &str = "trash";
@@ -25,6 +26,10 @@ Files under the system temporary directory are deleted permanently by default.
 
 Usage:
   trash [OPTION]... <file>...
+  trash --list
+  trash --restore <pattern>...
+  trash --remove <pattern>...
+  trash --empty
   trash --help
   trash --version
 
@@ -46,6 +51,14 @@ Options:
 
   --                    treat all remaining arguments as literal file names
 
+Trash management:
+      --list            list the files currently in the trash
+      --restore <pattern>...  restore trashed files matching the patterns
+      --remove <pattern>...   permanently delete trashed files matching the patterns
+      --empty           permanently delete everything in the trash (asks y/N)
+      --trash-dir <dir> limit the management modes to one trash directory
+
+A pattern is a path, a path prefix, a file name, or a glob with '*' and '?'.
 By default this tool is safe: operands outside /tmp are moved to the trash so
 they can be recovered. Operands inside /tmp are removed permanently because
 they are already temporary. Use --trash-tmp to trash them anyway.
@@ -67,6 +80,10 @@ fn main() {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        ParseResult::Error(message) => {
+            eprintln!("{ERROR_PREFIX}: {message}");
+            process::exit(1);
+        }
         ParseResult::Run(options) => options,
     };
 
@@ -77,6 +94,47 @@ fn main() {
 }
 
 fn run(options: Options) -> i32 {
+    let scope = if options.trash_dirs.is_empty() {
+        None
+    } else {
+        Some(options.trash_dirs.as_slice())
+    };
+
+    match options.mode {
+        Mode::List => {
+            if !options.operands.is_empty() {
+                eprintln!("{ERROR_PREFIX}: --list does not take operands");
+                return 1;
+            }
+            manage::list(scope)
+        }
+        Mode::Restore => {
+            if options.operands.is_empty() {
+                eprintln!("{ERROR_PREFIX}: --restore requires at least one pattern");
+                return 1;
+            }
+            manage::restore(&options.operands, scope)
+        }
+        Mode::Purge => {
+            if options.operands.is_empty() {
+                eprintln!("{ERROR_PREFIX}: --remove requires at least one pattern");
+                return 1;
+            }
+            manage::purge(&options.operands, scope, options.force)
+        }
+        Mode::Empty => {
+            if !options.operands.is_empty() {
+                eprintln!("{ERROR_PREFIX}: --empty does not take operands");
+                return 1;
+            }
+            manage::empty(scope)
+        }
+        Mode::Remove => run_remove(options),
+    }
+}
+
+/// The rm-compatible mode: move every operand to the trash.
+fn run_remove(options: Options) -> i32 {
     if options.operands.is_empty() {
         eprintln!("{USAGE}");
         return 1;
@@ -184,8 +242,7 @@ fn confirm(prompt: &str) -> bool {
     if io::stdin().read_line(&mut answer).is_err() {
         return false;
     }
-    let answer = answer.trim_start();
-    answer.starts_with('y') || answer.starts_with('Y')
+    manage::is_yes(&answer)
 }
 
 fn format_error(err: &Error) -> String {

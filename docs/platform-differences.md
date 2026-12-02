@@ -58,6 +58,24 @@ Source used:
 
 - `trash-5.2.5/src/windows.rs`
 
+## Trash management modes
+
+The `--list`, `--restore`, `--remove` and `--empty` modes need a trash that can
+be enumerated, which the `trash` crate exposes through its `os_limited` module.
+That module exists on Windows and on every Unix target except macOS, iOS and
+Android.
+
+Practical consequences:
+
+- On Linux and Windows the modes work against the Freedesktop trash and the
+  Recycle Bin.
+- On macOS the modes report `managing the trash is not supported on this
+  platform` and exit with status 1.
+- The deletion mode is unaffected by this and keeps working on every platform.
+
+The `build.rs` script mirrors the crate's own configuration guard and exposes it
+as the `trash_os_limited` cfg flag, so the two never drift apart.
+
 ## Compatibility Promise
 
 The CLI compatibility contract in [rm-option-compatibility.md](rm-option-compatibility.md) is intended to remain platform-independent.

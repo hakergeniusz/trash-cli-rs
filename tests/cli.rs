@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::{Builder, TempDir};
 
@@ -61,7 +61,7 @@ fn make_xdgdir() -> TempDir {
 fn run_with_input(xdg: &Path, cwd: &Path, input: &str, args: &[&str]) -> Output {
     let mut child = Command::new(bin())
         .current_dir(cwd)
-        .env("XDG_DATA_HOME", xdg)
+        .env("XDG_DATA_HOME", canonical(xdg))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -397,4 +397,371 @@ fn refuses_to_remove_the_temp_directory_root() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr.contains("refusing to remove the temporary directory"));
+}
+
+/// Run the binary against an isolated XDG data home so the real trash is never
+/// touched, and return the trash directory it uses.
+fn isolated_trash() -> (TempDir, PathBuf) {
+    let xdg = make_xdgdir();
+    let trash = canonical(xdg.path()).join("Trash");
+    (xdg, trash)
+}
+
+/// Resolve a path, so a symlinked build directory does not put the trash on
+/// another filesystem than the files it should hold.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Trash a file into the isolated XDG data home.
+fn trash_into(xdg: &Path, path: &Path) -> Output {
+    run_with_input(xdg, path.parent().unwrap(), "", &[path_str(path)])
+}
+
+/// Quote an argument for the shell that `script` uses.
+#[cfg(unix)]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Run the binary on a pseudo terminal, so the interactive confirmation can be
+/// answered.
+#[cfg(unix)]
+fn run_on_terminal(xdg: &Path, cwd: &Path, input: &str, args: &[&str]) -> Output {
+    let mut command_line = shell_quote(bin());
+    for arg in args {
+        command_line.push(' ');
+        command_line.push_str(&shell_quote(arg));
+    }
+
+    let mut child = Command::new("script")
+        .arg("-qec")
+        .arg(&command_line)
+        .arg("/dev/null")
+        .current_dir(cwd)
+        .env("XDG_DATA_HOME", canonical(xdg))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn trash binary on a terminal");
+    child
+        .stdin
+        .take()
+        .expect("stdin was piped")
+        .write_all(input.as_bytes())
+        .expect("failed to write stdin");
+    child.wait_with_output().expect("failed to wait for trash")
+}
+
+#[test]
+fn lists_the_contents_of_the_trash() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-list-");
+    let file = scratch.path().join("listed.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+    assert!(trash.join("files").join("listed.txt").exists());
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &["--list", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("listed.txt"));
+}
+
+#[test]
+fn list_reports_an_empty_trash() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-list-empty-");
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &["--list", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("The trash is empty."));
+}
+
+#[test]
+fn list_rejects_operands() {
+    let output = run_trash(&["--list", "file.txt"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("--list does not take operands"));
+}
+
+#[test]
+fn restores_a_trashed_file_to_its_original_path() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-restore-");
+    let file = scratch.path().join("restored.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+    assert!(!file.exists());
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &[
+            "--restore",
+            path_str(&file),
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        file.exists(),
+        "the file should be back at its original path"
+    );
+    assert!(!trash.join("files").join("restored.txt").exists());
+}
+
+#[test]
+fn restores_every_file_matching_a_glob() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-restore-glob-");
+    let first = scratch.path().join("first.log");
+    let second = scratch.path().join("second.log");
+    let other = scratch.path().join("other.txt");
+    write_file(&first);
+    write_file(&second);
+    write_file(&other);
+
+    assert!(trash_into(xdg.path(), &first).status.success());
+    assert!(trash_into(xdg.path(), &second).status.success());
+    assert!(trash_into(xdg.path(), &other).status.success());
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &["--restore", "*.log", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(first.exists());
+    assert!(second.exists());
+    assert!(!other.exists(), "the other file should stay in the trash");
+}
+
+#[test]
+fn restore_reports_a_pattern_that_matches_nothing() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-restore-miss-");
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &["--restore", "missing.txt", "--trash-dir", path_str(&trash)],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("no trashed file matches 'missing.txt'"));
+}
+
+#[test]
+fn restore_requires_a_pattern() {
+    let output = run_trash(&["--restore"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("--restore requires at least one pattern"));
+}
+
+#[test]
+fn remove_deletes_a_single_file_from_the_trash() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-remove-");
+    let file = scratch.path().join("doomed.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+
+    // The removal is permanent, so it is confirmed on the terminal. There is
+    // no terminal here, so --force is used to skip the prompt.
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &[
+            "--force",
+            "--remove",
+            "doomed.txt",
+            "--trash-dir",
+            path_str(&trash),
+        ],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!trash.join("files").join("doomed.txt").exists());
+    assert!(!trash.join("info").join("doomed.txt.trashinfo").exists());
+}
+
+#[test]
+fn remove_declines_without_a_terminal() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-remove-decline-");
+    let file = scratch.path().join("kept.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "y\n",
+        &["--remove", "kept.txt", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        trash.join("files").join("kept.txt").exists(),
+        "the file should still be in the trash"
+    );
+    assert!(stdout(&output).contains("Aborted."));
+}
+
+#[test]
+fn remove_requires_a_pattern() {
+    let output = run_trash(&["--remove"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("--remove requires at least one pattern"));
+}
+
+#[test]
+fn empty_refuses_to_run_without_a_terminal() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-empty-notty-");
+    let file = scratch.path().join("safe.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "y\n",
+        &["--empty", "--trash-dir", path_str(&trash)],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("refusing to empty the trash"));
+    assert!(
+        trash.join("files").join("safe.txt").exists(),
+        "the file should still be in the trash"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_empties_the_trash_after_a_yes_on_the_terminal() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-empty-");
+    let file = scratch.path().join("gone.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+
+    // The answer is typed on a pseudo terminal, because the tool refuses to
+    // empty the trash when the standard input is not interactive.
+    let output = run_on_terminal(
+        xdg.path(),
+        scratch.path(),
+        "y\n",
+        &["--empty", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("emptied the trash"));
+    assert!(!trash.join("files").join("gone.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_keeps_the_trash_after_a_no_on_the_terminal() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-empty-no-");
+    let file = scratch.path().join("kept.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+
+    let output = run_on_terminal(
+        xdg.path(),
+        scratch.path(),
+        "n\n",
+        &["--empty", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Aborted."));
+    assert!(
+        trash.join("files").join("kept.txt").exists(),
+        "the file should still be in the trash"
+    );
+}
+
+#[test]
+fn empty_rejects_operands() {
+    let output = run_trash(&["--empty", "file.txt"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("--empty does not take operands"));
+}
+
+#[test]
+fn trash_dir_limits_the_management_modes() {
+    let (xdg, trash) = isolated_trash();
+    let scratch = make_scratchdir("trash-dir-");
+    let file = scratch.path().join("scoped.txt");
+    write_file(&file);
+
+    assert!(trash_into(xdg.path(), &file).status.success());
+
+    // A different trash directory must not see the file.
+    let other = scratch.path().join("other-trash");
+    create_directory(&other);
+
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &["--list", "--trash-dir", path_str(&other)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("The trash is empty."));
+
+    // The real trash directory does see it.
+    let output = run_with_input(
+        xdg.path(),
+        scratch.path(),
+        "",
+        &["--list", "--trash-dir", path_str(&trash)],
+    );
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("scoped.txt"));
+}
+
+#[test]
+fn conflicting_management_modes_are_rejected() {
+    let output = run_trash(&["--list", "--empty"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("--list cannot be combined with --empty"));
 }

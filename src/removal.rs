@@ -129,10 +129,19 @@ mod tests {
         assert!(is_in_temp_dir(&child));
         assert!(is_temp_dir_root(&temp));
 
-        let outside = temp.with_file_name(format!(
-            "{}-outside",
-            temp.file_name().unwrap().to_string_lossy()
-        ));
+        // Everything below /tmp is temporary as well, so the path outside the
+        // temporary directory is taken from the root of the filesystem.
+        let outside = PathBuf::from("/")
+            .join("trash-cli-rs-outside")
+            .join("file.txt");
         assert!(!is_in_temp_dir(&outside));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn treats_the_literal_tmp_directory_as_temporary() {
+        // The temporary directory may point somewhere else, but /tmp always
+        // counts as temporary.
+        assert!(is_in_temp_dir(Path::new("/tmp/scratch.txt")));
     }
 }

@@ -13,6 +13,9 @@ Upstream deliberately *ignores* `rm` flags; this fork gives them their real
 meaning (force, interactive, verbose, recursive, directory handling, root
 protection) while keeping the "trash by default" safety model.
 
+The tool also manages the trash itself: it can list the trashed items, restore
+them, remove single entries and empty the trash.
+
 ## Installation
 
 ```bash
@@ -43,6 +46,13 @@ trash --trash-tmp /tmp/scratch.tmp # trash it instead of deleting it
 trash -- -rf                       # trash a file literally named "-rf"
 ```
 
+```bash
+trash --list                        # what is in the trash right now
+trash --restore report.txt          # bring a trashed file back
+trash --remove '*.log'              # permanently delete matching entries
+trash --empty                       # empty the whole trash (asks y/N)
+```
+
 ## Options
 
 | Option | Meaning |
@@ -65,6 +75,42 @@ trash -- -rf                       # trash a file literally named "-rf"
 Unknown dashed arguments are treated as literal operands, so a typo like
 `trash -W file` will not silently ignore `file`. As with `rm`, use `--` or an
 explicit path for names starting with `-`.
+
+## Trash management
+
+Besides deleting files, the tool can manage what is already in the trash:
+
+| Mode | Meaning |
+| ---- | ------- |
+| `--list` | List the trashed items with their deletion time and original path. |
+| `--restore <pattern>...` | Restore the matching items to their original location. |
+| `--remove <pattern>...` | Permanently delete the matching items. |
+| `--empty` | Permanently delete every item in the trash. |
+| `--trash-dir <dir>` | Limit the management modes to a single trash directory. |
+
+A pattern is a path, a path prefix, a file name, or a glob with `*` and `?`.
+It is matched against both the original path and the file name, so
+`trash --restore report.txt` finds `~/docs/report.txt` as well as
+`trash --restore '*.log'` finds every trashed log file.
+
+Safety rules for the destructive modes:
+
+- `--remove` asks for confirmation on the terminal before it deletes anything;
+  `--force` skips the prompt.
+- `--empty` always needs a `y` typed on an interactive terminal and refuses to
+  run when the standard input is not a terminal, so a script cannot empty the
+  trash by accident.
+- Restoring never overwrites an existing file, the collision is reported
+  instead.
+- The management modes only ever touch the trash, never the files outside it.
+
+Without `--trash-dir` every trash directory the user can reach is managed, which
+includes the mount-local trash directories of other filesystems. Use
+`--trash-dir ~/.local/share/Trash` to work on the home trash only.
+
+Listing, restoring and purging need a trash that can be enumerated, which is
+the FreeDesktop trash on Linux and the Recycle Bin on Windows. On macOS these
+commands report that managing the trash is not supported.
 
 ## Behavior
 

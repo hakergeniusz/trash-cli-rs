@@ -3,6 +3,11 @@
 //! The goal is to accept the options a user is used to from `rm` and to give
 //! them their real meaning, while the underlying action stays "move to trash"
 //! (except for paths under the temporary directory, see [`crate::removal`]).
+//!
+//! On top of the rm-compatible mode, four management modes operate on the
+//! trash itself: `--list`, `--restore`, `--remove` and `--empty`.
+
+use std::path::PathBuf;
 
 /// How often the user is asked for confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -16,6 +21,22 @@ pub enum Interactive {
     Always,
 }
 
+/// What the tool was asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Move the operands to the trash, like `rm`.
+    #[default]
+    Remove,
+    /// List the contents of the trash.
+    List,
+    /// Restore trashed files back to their original location.
+    Restore,
+    /// Permanently remove individual files from the trash.
+    Purge,
+    /// Permanently remove everything from the trash.
+    Empty,
+}
+
 /// Top-level action requested on the command line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommandMode {
@@ -27,6 +48,8 @@ pub enum CommandMode {
 /// Parsed options plus the operand paths.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
+    /// What the tool was asked to do.
+    pub mode: Mode,
     /// `-f`, `--force`: ignore missing operands and prompt never (unless a
     /// later `-i`/`-I`/`--interactive` option overrides it).
     pub force: bool,
@@ -44,13 +67,18 @@ pub struct Options {
     pub preserve_root: bool,
     /// Fork-specific: force trashing even under the temporary directory.
     pub trash_tmp: bool,
-    /// Paths to remove.
+    /// Trash folders the management modes are limited to.
+    ///
+    /// Empty means every trash folder the user can reach.
+    pub trash_dirs: Vec<PathBuf>,
+    /// Paths to remove, or the patterns selecting trashed items.
     pub operands: Vec<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            mode: Mode::Remove,
             force: false,
             interactive: Interactive::Never,
             recursive: false,
@@ -59,6 +87,7 @@ impl Default for Options {
             one_file_system: false,
             preserve_root: true,
             trash_tmp: false,
+            trash_dirs: Vec::new(),
             operands: Vec::new(),
         }
     }
@@ -70,6 +99,8 @@ pub enum ParseResult {
     Run(Options),
     Help,
     Version,
+    /// The command line does not make sense.
+    Error(String),
 }
 
 /// Recognized short option letters. `-P` is the macOS no-op flag and is kept
@@ -87,11 +118,16 @@ pub fn parse(args: &[String]) -> ParseResult {
     let mut parse_flags = true;
     let mut force_seen = false;
     let mut interactive_choice: Option<Interactive> = None;
+    let mut mode: Option<Mode> = None;
+    let mut index = 0;
 
-    for arg in args {
+    while index < args.len() {
+        let arg = &args[index];
+
         if parse_flags {
             if arg == "--" {
                 parse_flags = false;
+                index += 1;
                 continue;
             }
 
@@ -113,10 +149,45 @@ pub fn parse(args: &[String]) -> ParseResult {
                     }
                     "interactive=once" => interactive_choice = Some(Interactive::Once),
                     "interactive=never" => interactive_choice = Some(Interactive::Never),
-                    // Unknown dashed arguments are deliberately kept as literal
-                    // operands. This is the safety contract inherited upstream.
-                    _ => options.operands.push(arg.clone()),
+                    "list" => match set_mode(&mut mode, Mode::List) {
+                        Ok(()) => {}
+                        Err(message) => return ParseResult::Error(message),
+                    },
+                    "restore" => match set_mode(&mut mode, Mode::Restore) {
+                        Ok(()) => {}
+                        Err(message) => return ParseResult::Error(message),
+                    },
+                    "remove" => match set_mode(&mut mode, Mode::Purge) {
+                        Ok(()) => {}
+                        Err(message) => return ParseResult::Error(message),
+                    },
+                    "empty" => match set_mode(&mut mode, Mode::Empty) {
+                        Ok(()) => {}
+                        Err(message) => return ParseResult::Error(message),
+                    },
+                    "trash-dir" => {
+                        index += 1;
+                        match args.get(index) {
+                            Some(value) => options.trash_dirs.push(PathBuf::from(value)),
+                            None => {
+                                return ParseResult::Error(
+                                    "--trash-dir requires a directory".to_string(),
+                                )
+                            }
+                        }
+                    }
+                    _ => {
+                        // A "--trash-dir=DIR" spelling is accepted as well.
+                        if let Some(value) = long.strip_prefix("trash-dir=") {
+                            options.trash_dirs.push(PathBuf::from(value));
+                        } else {
+                            // Unknown dashed arguments are deliberately kept as literal
+                            // operands. This is the safety contract inherited upstream.
+                            options.operands.push(arg.clone());
+                        }
+                    }
                 }
+                index += 1;
                 continue;
             }
 
@@ -137,17 +208,47 @@ pub fn parse(args: &[String]) -> ParseResult {
                         _ => unreachable!("is_short_cluster only accepts known flags"),
                     }
                 }
+                index += 1;
                 continue;
             }
         }
 
         options.operands.push(arg.clone());
+        index += 1;
     }
 
     options.force = force_seen;
     options.interactive = interactive_choice.unwrap_or(Interactive::Never);
+    options.mode = mode.unwrap_or(Mode::Remove);
 
     ParseResult::Run(options)
+}
+
+/// Record the requested mode, rejecting conflicting combinations.
+fn set_mode(mode: &mut Option<Mode>, requested: Mode) -> Result<(), String> {
+    match mode {
+        None => {
+            *mode = Some(requested);
+            Ok(())
+        }
+        Some(current) if *current == requested => Ok(()),
+        Some(current) => Err(format!(
+            "{} cannot be combined with {}",
+            mode_name(*current),
+            mode_name(requested)
+        )),
+    }
+}
+
+/// The command-line spelling of a mode, used in error messages.
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Remove => "the default mode",
+        Mode::List => "--list",
+        Mode::Restore => "--restore",
+        Mode::Purge => "--remove",
+        Mode::Empty => "--empty",
+    }
 }
 
 /// `-h`/`--help` and `-V`/`--version` win wherever they appear before `--`,
@@ -176,7 +277,8 @@ fn is_short_cluster(arg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_mode, parse, CommandMode, Interactive, ParseResult};
+    use super::{command_mode, parse, CommandMode, Interactive, Mode, ParseResult};
+    use std::path::PathBuf;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -267,5 +369,70 @@ mod tests {
         };
         assert!(!options.preserve_root);
         assert!(options.trash_tmp);
+    }
+
+    #[test]
+    fn parses_management_modes() {
+        for (flag, expected) in [
+            ("--list", Mode::List),
+            ("--restore", Mode::Restore),
+            ("--remove", Mode::Purge),
+            ("--empty", Mode::Empty),
+        ] {
+            let ParseResult::Run(options) = parse(&args(&[flag, "x"])) else {
+                panic!("expected run");
+            };
+            assert_eq!(options.mode, expected);
+            assert_eq!(options.operands, vec!["x"]);
+        }
+    }
+
+    #[test]
+    fn defaults_to_the_remove_mode() {
+        let ParseResult::Run(options) = parse(&args(&["file"])) else {
+            panic!("expected run");
+        };
+        assert_eq!(options.mode, Mode::Remove);
+    }
+
+    #[test]
+    fn rejects_conflicting_management_modes() {
+        assert!(matches!(
+            parse(&args(&["--list", "--empty"])),
+            ParseResult::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--restore", "--remove"])),
+            ParseResult::Error(_)
+        ));
+    }
+
+    #[test]
+    fn allows_the_same_mode_twice() {
+        let ParseResult::Run(options) = parse(&args(&["--list", "--list"])) else {
+            panic!("expected run");
+        };
+        assert_eq!(options.mode, Mode::List);
+    }
+
+    #[test]
+    fn parses_trash_dir_in_both_spellings() {
+        let ParseResult::Run(options) = parse(&args(&["--trash-dir", "/tmp/trash"])) else {
+            panic!("expected run");
+        };
+        assert_eq!(options.trash_dirs, vec![PathBuf::from("/tmp/trash")]);
+
+        let ParseResult::Run(options) = parse(&args(&["--trash-dir=/tmp/other"])) else {
+            panic!("expected run");
+        };
+        assert_eq!(options.trash_dirs, vec![PathBuf::from("/tmp/other")]);
+    }
+
+    #[test]
+    fn rejects_trash_dir_without_a_value() {
+        assert!(matches!(
+            parse(&args(&["--trash-dir"])),
+            ParseResult::Error(_)
+        ));
     }
 }

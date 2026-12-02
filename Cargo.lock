@@ -429,6 +429,7 @@ dependencies = [
 name = "trash-cli-rs"
 version = "2.0.0"
 dependencies = [
+ "chrono",
  "tempfile",
  "trash",
 ]

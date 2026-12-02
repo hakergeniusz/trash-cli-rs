@@ -58,6 +58,22 @@
 
 - `trash-5.2.5/src/windows.rs`
 
+## 回收站管理模式
+
+`--list`、`--restore`、`--remove`、`--empty` 需要能够枚举回收站，`trash` crate 通过
+其 `os_limited` 模块提供该能力。该模块存在于 Windows 以及除 macOS、iOS、Android
+以外的所有 Unix 目标上。
+
+实际影响：
+
+- 在 Linux 和 Windows 上，这些模式分别作用于 FreeDesktop 回收站和回收站（Recycle Bin）。
+- 在 macOS 上，这些模式会输出 `managing the trash is not supported on this platform`
+  并以状态码 1 退出。
+- 删除模式不受影响，在所有平台上照常工作。
+
+`build.rs` 脚本复刻了 crate 自身的条件编译守卫，并把它暴露为 `trash_os_limited`
+cfg 标记，避免两边出现偏差。
+
 ## 兼容性长期承诺
 
 [rm-option-compatibility.md](rm-option-compatibility.md) 中定义的 CLI 兼容契约，目标是保持平台无关。

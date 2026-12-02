@@ -13,6 +13,7 @@ name = "trash"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 trash = "5"
 
 [dev-dependencies]
