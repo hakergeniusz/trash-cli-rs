@@ -1,49 +1,24 @@
 # Release Checklist
 
-This checklist is the release process for `trash-cli-rs`.
+## Before release
 
-## Required Inputs
-
-- target version
-- final changelog / release notes text
-
-## Checklist
-
-1. Review `CHANGELOG.md` and make sure `Unreleased` reflects the actual changes.
+1. Update `blood/package.blood` and the version printed by the CLI.
 2. Run `just release-check`.
-3. Verify a clean install path with the locked dependency graph:
-   `just install-smoke`
-4. Confirm the CLI contract docs still match reality:
-   - `README.md`
-   - `docs/rm-option-compatibility.md`
-   - `docs/platform-differences.md`
-5. Update `CHANGELOG.md`:
-   - move relevant items out of `Unreleased`
-   - add a dated version section
-6. Prepare the release commit and tag:
-   `just prepare-release <version>`
-7. Review the generated diff and tag locally.
-8. Publish:
-   `just publish <version>`
-9. Confirm GitHub Actions created the GitHub Release for the pushed tag.
-10. Confirm the release contains packaged binaries for:
-    - Linux x64
-    - Linux arm64
-    - Windows x64
-    - macOS arm64
-    - macOS Intel
+3. Review the CLI contract in `README.md`, `docs/rm-option-compatibility.md`,
+   `docs/tmp-behavior.md`, and `docs/platform-differences.md`.
+4. Confirm the release notes describe Linux x86-64 and arm64 support and the `gio`
+   runtime dependency.
+5. Push a version tag after the branch checks pass.
 
-## Minimum Acceptance Criteria
+## Acceptance criteria
 
-- `cargo fmt --all --check` passes
-- `cargo test` passes
-- `cargo install --path . --locked` succeeds in a temporary root
-- documentation matches the released behavior
+- `blood check` passes.
+- `blood test` passes.
+- `blood lint` reports no findings.
+- `blood build` produces the `trash` executable.
+- The executable's `--version` output matches `blood/package.blood`.
+- Native Linux x86-64 and arm64 CI jobs build and test the binary.
+- Both Linux architecture archives are attached to the GitHub Release.
 
-## Notes
-
-- `just release-check` is the stable preflight entrypoint.
-- Pushing a version tag now triggers the release job in `.github/workflows/ci.yml`, which creates a GitHub Release automatically after the CI matrix passes.
-- The same workflow also uploads packaged binaries for each supported release target as GitHub Release assets.
-- If the CLI contract changes, update docs before shipping.
-- If behavior differs by platform, update `docs/platform-differences.md` before shipping.
+There are no Cargo or crates.io release steps. Windows and macOS are not release
+targets for this Blood version.
