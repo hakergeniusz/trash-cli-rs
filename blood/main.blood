@@ -318,10 +318,10 @@ fn windows_recycle_list_script() -> str {
 }
 
 fn windows_recycle_action_script(item_path: str, original: str, restore: bool) -> str {
-    let verb = if restore { "RESTORE" } else { "DELETE" }
+    let verb_name = if restore { "Restore" } else { "Delete" }
     let quoted = powershell_literal(item_path)
     let original_quoted = powershell_literal(original)
-    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); $$target=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} } | Select-Object -First 1; if ($$null -eq $$target) { [Console]::Error.WriteLine('Recycle Bin item not found'); exit 1 }; $$target.InvokeVerb('${verb}'); $$deadline=[datetime]::UtcNow.AddSeconds(5); do { Start-Sleep -Milliseconds 100; $$remaining=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} }; $$restored=Test-Path -LiteralPath ${original_quoted}; if ($$null -eq $$remaining -and (!${restore} -or $$restored)) { exit 0 } } while ([datetime]::UtcNow -lt $$deadline); [Console]::Error.WriteLine('Recycle Bin operation did not complete'); exit 1"
+    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); $$target=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} } | Select-Object -First 1; if ($$null -eq $$target) { [Console]::Error.WriteLine('Recycle Bin item not found'); exit 1 }; $$verb=$$target.Verbs() | Where-Object { $$_.Name -match '${verb_name}' } | Select-Object -First 1; if ($$null -eq $$verb) { [Console]::Error.WriteLine('Recycle Bin ${verb_name} verb not found'); exit 1 }; $$verb.DoIt(); $$deadline=[datetime]::UtcNow.AddSeconds(5); do { Start-Sleep -Milliseconds 100; $$remaining=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} }; $$restored=Test-Path -LiteralPath ${original_quoted}; if ($$null -eq $$remaining -and (!${restore} -or $$restored)) { exit 0 } } while ([datetime]::UtcNow -lt $$deadline); [Console]::Error.WriteLine('Recycle Bin operation did not complete'); exit 1"
 }
 
 fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process } {
@@ -334,7 +334,8 @@ fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process 
     try { return .Ok(std.sys.Process.run(command)?.stdout) } catch {
         std.sys.IoError { .. } => return .Err("could not run PowerShell"),
         std.sys.Nonzero { output } => {
-            return .Err(if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() })
+            let message = if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() }
+            return .Err(if message.is_empty() { "osascript failed without diagnostic output" } else { message })
         }
     }
 }
@@ -1013,12 +1014,13 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     assert listing.contains("System.Recycle.DateDeleted")
     assert listing.contains("Join-Path")
     let restore = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", true)
-    assert restore.contains("InvokeVerb('RESTORE')")
+    assert restore.contains("$$target.Verbs()")
+    assert restore.contains("$$verb.DoIt()")
     assert restore.contains("C:\\$$Recycle.Bin\\item")
     assert restore.contains("Test-Path -LiteralPath 'C:\\Users\\Me\\file.txt'")
     assert restore.contains("Recycle Bin operation did not complete")
     let remove = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", false)
-    assert remove.contains("InvokeVerb('DELETE')")
+    assert remove.contains("$$verb.DoIt()")
     assert listing.contains("$$infoName='$$I' + $$name.Substring(2)")
     assert listing.contains("GetString($$bytes, 28")
     assert listing.contains(".TrimEnd([char]0)")
