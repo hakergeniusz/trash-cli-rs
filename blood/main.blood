@@ -320,7 +320,7 @@ fn windows_recycle_list_script() -> str {
 fn windows_recycle_action_script(item_path: str, original: str, restore: bool) -> str {
     let quoted = powershell_literal(item_path)
     let original_quoted = powershell_literal(original)
-    "$$ErrorActionPreference='Stop'; $$itemPath=${quoted}; $$original=${original_quoted}; if (-not (Test-Path -LiteralPath $$itemPath)) { [Console]::Error.WriteLine('Recycle Bin data file not found'); exit 1 }; $$name=[IO.Path]::GetFileName($$itemPath); $$infoPath=Join-Path ([IO.Path]::GetDirectoryName($$itemPath)) ('$$I' + $$name.Substring(2)); if (-not (Test-Path -LiteralPath $$infoPath -PathType Leaf)) { [Console]::Error.WriteLine('Recycle Bin metadata file not found'); exit 1 }; if (${restore}) { if (Test-Path -LiteralPath $$original) { [Console]::Error.WriteLine('Restore destination already exists'); exit 1 }; $$parent=[IO.Path]::GetDirectoryName($$original); if (-not (Test-Path -LiteralPath $$parent -PathType Container)) { [Console]::Error.WriteLine('Restore parent directory not found'); exit 1 }; Move-Item -LiteralPath $$itemPath -Destination $$original; if (Test-Path -LiteralPath $$itemPath) { [Console]::Error.WriteLine('Recycle Bin data file remained after restore'); exit 1 }; Remove-Item -LiteralPath $$infoPath -Force; if (-not (Test-Path -LiteralPath $$original)) { [Console]::Error.WriteLine('Restored file was not found at its original path'); exit 1 } } else { Remove-Item -LiteralPath $$itemPath -Force -Recurse; if (Test-Path -LiteralPath $$itemPath) { [Console]::Error.WriteLine('Recycle Bin data file remained after deletion'); exit 1 }; Remove-Item -LiteralPath $$infoPath -Force; if (Test-Path -LiteralPath $$infoPath) { [Console]::Error.WriteLine('Recycle Bin metadata remained after deletion'); exit 1 } }"
+    "$$ErrorActionPreference='Stop'; $$itemPath=${quoted}; $$original=${original_quoted}; if (-not (Test-Path -LiteralPath $$itemPath)) { [Console]::Error.WriteLine('Recycle Bin data file not found'); exit 1 }; $$name=[IO.Path]::GetFileName($$itemPath); $$infoPath=Join-Path ([IO.Path]::GetDirectoryName($$itemPath)) ('$$I' + $$name.Substring(2)); if (-not (Test-Path -LiteralPath $$infoPath -PathType Leaf)) { [Console]::Error.WriteLine('Recycle Bin metadata file not found'); exit 1 }; if (${restore}) { if (Test-Path -LiteralPath $$original) { [Console]::Error.WriteLine('Restore destination already exists'); exit 1 }; $$parent=[IO.Path]::GetDirectoryName($$original); if (-not (Test-Path -LiteralPath $$parent -PathType Container)) { [Console]::Error.WriteLine('Restore parent directory not found'); exit 1 }; if (Test-Path -LiteralPath $$itemPath -PathType Container) { [IO.Directory]::Move($$itemPath, $$original) } else { [IO.File]::Move($$itemPath, $$original) }; if (Test-Path -LiteralPath $$itemPath) { [Console]::Error.WriteLine('Recycle Bin data file remained after restore'); exit 1 }; Remove-Item -LiteralPath $$infoPath -Force; if (-not (Test-Path -LiteralPath $$original)) { [Console]::Error.WriteLine('Restored file was not found at its original path'); exit 1 }; [Console]::Out.WriteLine('restored-path=' + [IO.Path]::GetFullPath($$original)) } else { Remove-Item -LiteralPath $$itemPath -Force -Recurse; if (Test-Path -LiteralPath $$itemPath) { [Console]::Error.WriteLine('Recycle Bin data file remained after deletion'); exit 1 }; Remove-Item -LiteralPath $$infoPath -Force; if (Test-Path -LiteralPath $$infoPath) { [Console]::Error.WriteLine('Recycle Bin metadata remained after deletion'); exit 1 } }"
 }
 
 fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process } {
@@ -334,7 +334,7 @@ fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process 
         std.sys.IoError { .. } => return .Err("could not run PowerShell"),
         std.sys.Nonzero { output } => {
             let message = if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() }
-            return .Err(if message.is_empty() { "osascript failed without diagnostic output" } else { message })
+            return .Err(if message.is_empty() { "PowerShell failed without diagnostic output" } else { message })
         }
     }
 }
@@ -408,7 +408,8 @@ fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.F
     let trashed_path = try { std.sys.Process.run(command)?.stdout.trim() } catch {
         std.sys.IoError { .. } => return .Err("could not run osascript"),
         std.sys.Nonzero { output } => {
-            return .Err(if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() })
+            let message = if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() }
+            return .Err(if message.is_empty() { "osascript failed without diagnostic output" } else { message })
         }
     }
     if trashed_path.is_empty() { return .Err("macOS did not return the trashed item path") }
@@ -1016,7 +1017,9 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     assert listing.contains("System.Recycle.DateDeleted")
     assert listing.contains("Join-Path")
     let restore = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", true)
-    assert restore.contains("Move-Item -LiteralPath $$itemPath -Destination $$original")
+    assert restore.contains("[IO.File]::Move($$itemPath, $$original)")
+    assert restore.contains("[IO.Directory]::Move($$itemPath, $$original)")
+    assert restore.contains("restored-path=")
     assert restore.contains("Recycle Bin data file remained after restore")
     assert restore.contains("C:\\$$Recycle.Bin\\item")
     assert restore.contains("Test-Path -LiteralPath $$original")
