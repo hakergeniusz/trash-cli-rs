@@ -88,7 +88,8 @@ directories it can discover from `/proc/self/mounts`.
 - `--trash-tmp` can fail when GIO has no usable trash for that filesystem.
 - Command-line paths are UTF-8 strings. Non-UTF-8 Unix path names are not
   supported by this Blood implementation yet.
-- Windows and macOS are not supported by this Blood release.
+- Windows and macOS backends are implemented but remain unverified until their
+  native CI jobs pass; see [platform differences](docs/platform-differences.md).
 
 More detail: [rm option compatibility](docs/rm-option-compatibility.md),
 [temporary paths](docs/tmp-behavior.md), and

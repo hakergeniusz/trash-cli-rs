@@ -82,7 +82,8 @@ trash --empty
 - 递归删除会操作符号链接本身，不会沿链接进入目标目录。
 - 如果 GIO 无法为文件系统找到可用回收站，`--trash-tmp` 会失败。
 - 目前只支持 UTF-8 路径；尚不支持 Unix 非 UTF-8 文件名。
-- 此 Blood 版本不支持 Windows 和 macOS。
+- Windows 和 macOS 后端已实现，但在各自的原生 CI 成功前仍未验证；
+  详见[平台差异](docs/platform-differences.md)。
 
 更多说明见 [rm 选项兼容性](docs/rm-option-compatibility.md)、
 [临时目录行为](docs/tmp-behavior.md) 和

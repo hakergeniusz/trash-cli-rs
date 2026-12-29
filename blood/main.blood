@@ -170,7 +170,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-fn run(opts: Options) -> u8 needs { std.sys.Host, std.sys.Tty } {
+fn run(opts: Options) -> u8 needs { std.sys.Host, std.sys.Tty, std.sys.Process } {
     if opts.mode == .List { return list_trash(opts) }
     if opts.mode == .Restore { return manage_patterns(opts, true) }
     if opts.mode == .Purge { return manage_patterns(opts, false) }
@@ -255,7 +255,8 @@ fn scan_trash(opts: Options) -> Vec<TrashItem> needs { std.sys.Fs, std.sys.Env, 
             let original = info_field(text, "Path=")
             if original.is_empty() { continue }
             let item_name = entry.name[0u64..entry.name.len() - 10u64].clone()
-            let item_path = std.path.join(files_dir, item_name)
+            if !safe_trash_item_name(item_name) { continue }
+            let item_path = std.path.join_in(std.path.host_flavor(), files_dir, item_name)
             if !(std.sys.Fs.exists(item_path) ?? false) { continue }
             items.push(TrashItem {
                 files_dir: files_dir.clone(),
@@ -307,14 +308,20 @@ fn decode_hex(encoded: str) -> str {
     std.text.from_utf8(bytes) ?? ""
 }
 
-fn windows_recycle_list_script() -> str {
-    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); foreach ($$item in $$bin.Items()) { $$location=$$item.ExtendedProperty('System.Recycle.DeletedFrom'); if ([string]::IsNullOrWhiteSpace($$location)) { continue }; $$name=$$item.ExtendedProperty('System.ItemName'); if ([string]::IsNullOrWhiteSpace($$name)) { $$name=$$item.Name }; $$original=Join-Path ([string]$$location) ([string]$$name); $$date=$$item.ExtendedProperty('System.Recycle.DateDeleted'); $$stamp='unknown'; if ($$date) { $$stamp=([datetime]$$date).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) }; $$itemHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$item.Path)).Replace('-', ''); $$originalHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$original)).Replace('-', ''); [Console]::Out.WriteLine(\"$$itemHex|$$originalHex|$$stamp\") }"
+fn safe_trash_item_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." &&
+        !name.contains("/") && !name.contains("\\")
 }
 
-fn windows_recycle_action_script(item_path: str, restore: bool) -> str {
+fn windows_recycle_list_script() -> str {
+    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); foreach ($$item in $$bin.Items()) { $$itemPath=[string]$$item.Path; $$name=[IO.Path]::GetFileName($$itemPath); if ($$name.Length -lt 3 -or $$name.Substring(0, 2) -ne '$$R') { continue }; $$infoName='$$I' + $$name.Substring(2); $$infoPath=Join-Path ([IO.Path]::GetDirectoryName($$itemPath)) $$infoName; if (-not (Test-Path -LiteralPath $$infoPath -PathType Leaf)) { continue }; $$bytes=[IO.File]::ReadAllBytes($$infoPath); if ($$bytes.Length -lt 26) { continue }; $$version=[BitConverter]::ToUInt64($$bytes, 0); if ($$version -eq 2) { $$chars=[BitConverter]::ToUInt32($$bytes, 24); if ($$chars -eq 0 -or $$chars -gt [math]::Floor(($$bytes.Length - 28) / 2)) { continue }; $$original=[Text.Encoding]::Unicode.GetString($$bytes, 28, [int]($$chars * 2)) } elseif ($$version -eq 1) { $$original=[Text.Encoding]::Unicode.GetString($$bytes, 24, $$bytes.Length - 24).TrimEnd([char]0) } else { continue }; if ([string]::IsNullOrWhiteSpace($$original)) { continue }; $$date=$$item.ExtendedProperty('System.Recycle.DateDeleted'); $$stamp='unknown'; if ($$date) { $$stamp=([datetime]$$date).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) }; $$itemHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($$itemPath)).Replace('-', ''); $$originalHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$original)).Replace('-', ''); [Console]::Out.WriteLine(\"$$itemHex|$$originalHex|$$stamp\") }"
+}
+
+fn windows_recycle_action_script(item_path: str, original: str, restore: bool) -> str {
     let verb = if restore { "RESTORE" } else { "DELETE" }
     let quoted = powershell_literal(item_path)
-    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); $$target=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} } | Select-Object -First 1; if ($$null -eq $$target) { [Console]::Error.WriteLine('Recycle Bin item not found'); exit 1 }; $$target.InvokeVerb('${verb}')"
+    let original_quoted = powershell_literal(original)
+    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); $$target=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} } | Select-Object -First 1; if ($$null -eq $$target) { [Console]::Error.WriteLine('Recycle Bin item not found'); exit 1 }; $$target.InvokeVerb('${verb}'); $$deadline=[datetime]::UtcNow.AddSeconds(5); do { Start-Sleep -Milliseconds 100; $$remaining=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} }; $$restored=Test-Path -LiteralPath ${original_quoted}; if ($$null -eq $$remaining -and (!${restore} -or $$restored)) { exit 0 } } while ([datetime]::UtcNow -lt $$deadline); [Console]::Error.WriteLine('Recycle Bin operation did not complete'); exit 1"
 }
 
 fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process } {
@@ -332,8 +339,8 @@ fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process 
     }
 }
 
-fn windows_recycle_action(item_path: str, restore: bool) -> Result<(), str> needs { std.sys.Process } {
-    let _output = run_powershell(move windows_recycle_action_script(item_path, restore))?
+fn windows_recycle_action(item_path: str, original: str, restore: bool) -> Result<(), str> needs { std.sys.Process } {
+    let _output = run_powershell(move windows_recycle_action_script(item_path, original, restore))?
     .Ok(())
 }
 
@@ -387,13 +394,14 @@ fn macos_trash_script() -> str {
     "function run(argv) { ObjC.import('Foundation'); const manager = $.NSFileManager.defaultManager; const source = $.NSURL.fileURLWithPath(argv[0]); const result = Ref(); const error = Ref(); const ok = manager.trashItemAtURLResultingItemURLError(source, result, error); if (!ok) { throw ObjC.unwrap(error[0].localizedDescription); } return ObjC.unwrap(result[0].path); }"
 }
 
-fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let original = absolute_path(path)
     let command = std.sys.command("osascript")
     command.args.push("-l")
     command.args.push("JavaScript")
     command.args.push("-e")
     command.args.push(macos_trash_script())
-    command.args.push(path.clone())
+    command.args.push(original.clone())
     let trashed_path = try { std.sys.Process.run(command)?.stdout.trim() } catch {
         std.sys.IoError { .. } => return .Err("could not run osascript"),
         std.sys.Nonzero { output } => {
@@ -413,10 +421,20 @@ fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.F
     } else {
         ""
     }
-    let record = "${encode_hex(trashed_path)}|${encode_hex(path)}|unknown\n"
+    let deleted = deletion_timestamp()
+    let record = "${encode_hex(trashed_path)}|${encode_hex(original)}|${deleted}\n"
     let bytes = std.bytes.of_str("${old}${record}")
     try { std.sys.Fs.write_atomic(registry, bytes)? } catch { e => return .Err("$e") }
     .Ok(())
+}
+
+fn deletion_timestamp() -> str needs { std.sys.Process } {
+    let command = std.sys.command("date")
+    command.args.push("-u")
+    command.args.push("+%Y-%m-%dT%H:%M:%S")
+    try { return std.sys.Process.run(command)?.stdout.trim() } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return "unknown"
+    }
 }
 
 fn macos_remove_registry_item(item_path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
@@ -519,7 +537,12 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
         }
     }
     if !restore && !opts.force && !selected.is_empty() {
-        if !(confirm("Permanently remove ${selected.len()} item(s) from the trash? [y/N] ", true) ?? false) {
+        let answer = confirm("Permanently remove ${selected.len()} item(s) from the trash? [y/N] ", true)
+        if answer is .None {
+            std.sys.Stdio.eprintln("trash: refusing to remove trash entries without an interactive terminal; run this from a terminal so you can confirm")
+            return 1u8
+        }
+        if !(answer ?? false) {
             std.sys.Stdio.write_out("Aborted.\n") ?? {}
             return if failed { 1u8 } else { 0u8 }
         }
@@ -532,7 +555,7 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
     let removed = 0u64
     for item in selected {
         if is_windows_host() {
-            let result = windows_recycle_action(item.item_name, restore)
+            let result = windows_recycle_action(item.item_name, item.original, restore)
             match result {
                 .Ok(_) => {
                     if !restore { removed += 1u64 }
@@ -557,7 +580,7 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
             } else {
                 let parent = std.path.parent(item.original) ?? ""
                 let parent_is_dir = if parent.is_empty() { false } else {
-                    try { (std.sys.Fs.lstat(parent)?).kind == .Dir } catch {
+                    try { (std.sys.Fs.stat(parent)?).kind == .Dir } catch {
                         std.sys.IoError { .. } => false
                     }
                 }
@@ -572,16 +595,36 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
                         std.sys.Stdio.eprintln("trash: cannot restore '${item.original}'")
                         failed = true
                     } else {
-                        let _cleanup_ok = remove_trash_metadata(item).is_ok()
+                        if remove_trash_metadata(item).is_err() {
+                            std.sys.Stdio.eprintln("trash: restored '${item.original}' but could not remove its trash metadata")
+                            failed = true
+                        }
                         std.sys.Stdio.write_out("restored '${item.original}'\n") ?? {}
                     }
                 }
             }
         } else {
-            let meta = try { std.sys.Fs.lstat(item_path)? } catch { std.sys.IoError { .. } => continue }
+            let meta = try { std.sys.Fs.lstat(item_path)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => {
+                    std.sys.Stdio.eprintln("trash: item disappeared before removal: '${item.original}'")
+                    failed = true
+                    continue
+                },
+                e => {
+                    std.sys.Stdio.eprintln("trash: cannot inspect '${item.original}': $e")
+                    failed = true
+                    continue
+                }
+            }
             let result = if meta.kind == .Dir { remove_tree(item_path) } else { remove_path(item_path) }
-            if result.is_err() { failed = true } else {
-                let _cleanup_ok = remove_trash_metadata(item).is_ok()
+            if result.is_err() {
+                std.sys.Stdio.eprintln("trash: cannot permanently remove '${item.original}': ${result.err() ?? "unknown error"}")
+                failed = true
+            } else {
+                if remove_trash_metadata(item).is_err() {
+                    std.sys.Stdio.eprintln("trash: removed '${item.original}' but could not remove its trash metadata")
+                    failed = true
+                }
                 removed += 1u64
             }
         }
@@ -611,7 +654,7 @@ fn empty_trash(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let failed = false
     for item in items {
         if is_windows_host() {
-            match windows_recycle_action(item.item_name, false) {
+            match windows_recycle_action(item.item_name, item.original, false) {
                 .Ok(_) => {},
                 .Err(message) => {
                     std.sys.Stdio.eprintln("trash: cannot remove '${item.original}': $message")
@@ -622,11 +665,26 @@ fn empty_trash(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         }
         let item_path = trash_item_path(item)
         let meta = try { std.sys.Fs.lstat(item_path)? } catch {
-            std.sys.IoError { .. } => { failed = true; continue }
+            std.sys.IoError { kind: .NotFound, .. } => {
+                std.sys.Stdio.eprintln("trash: item disappeared before emptying: '${item.original}'")
+                failed = true
+                continue
+            },
+            e => {
+                std.sys.Stdio.eprintln("trash: cannot inspect '${item.original}': $e")
+                failed = true
+                continue
+            }
         }
         let result = if meta.kind == .Dir { remove_tree(item_path) } else { remove_path(item_path) }
-        if result.is_err() { failed = true } else {
-            let _cleanup_ok = remove_trash_metadata(item).is_ok()
+        if result.is_err() {
+            std.sys.Stdio.eprintln("trash: cannot permanently remove '${item.original}': ${result.err() ?? "unknown error"}")
+            failed = true
+        } else {
+            if remove_trash_metadata(item).is_err() {
+                std.sys.Stdio.eprintln("trash: removed '${item.original}' but could not remove its trash metadata")
+                failed = true
+            }
         }
     }
     if failed { return 1u8 }
@@ -643,7 +701,7 @@ fn item_matches(pattern: str, item: TrashItem) -> bool {
 
 fn trash_item_path(item: TrashItem) -> str {
     if item.files_dir.is_empty() { item.item_name.clone() }
-    else { std.path.join(item.files_dir, item.item_name) }
+    else { std.path.join_in(std.path.host_flavor(), item.files_dir, item.item_name) }
 }
 
 fn remove_trash_metadata(item: TrashItem) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
@@ -706,7 +764,9 @@ fn remove_one(path: str, opts: Options) -> Result<(), str> needs { std.sys.Fs, s
         e => return .Err("$e")
     }
     let is_dir = meta.kind == .Dir
-    if opts.preserve_root && std.path.is_root(std.path.normalize(path)) {
+    let flavor = std.path.host_flavor()
+    let normalized = std.path.normalize_in(flavor, path)
+    if opts.preserve_root && std.path.is_root_in(flavor, normalized) {
         return .Err("refusing to remove the root directory")
     }
     if opts.preserve_root && is_temp_root(path) {
@@ -738,7 +798,7 @@ fn remove_one(path: str, opts: Options) -> Result<(), str> needs { std.sys.Fs, s
     .Ok(())
 }
 
-fn trash_path(path: str, is_dir: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn trash_path(path: str, is_dir: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if is_macos_host() { return macos_trash_path(path) }
     let cmd = if is_windows_host() {
         let windows = std.sys.command("powershell.exe")
@@ -796,7 +856,7 @@ fn remove_path(path: str) -> Result<(), str> needs { std.sys.Fs } {
 fn remove_tree(path: str) -> Result<(), str> needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(path)? } catch { e => return .Err("$e") }
     for entry in entries {
-        let child = std.path.join(path, entry.name)
+        let child = std.path.join_in(std.path.host_flavor(), path, entry.name)
         if entry.kind == .Dir {
             match remove_tree(child) { .Err(e) => return .Err(e), .Ok(_) => {} }
         } else {
@@ -806,42 +866,79 @@ fn remove_tree(path: str) -> Result<(), str> needs { std.sys.Fs } {
     remove_path(path)
 }
 
-fn is_temp_root(path: str) -> bool needs { std.sys.Env } {
+fn is_temp_root(path: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let tmp = temp_directory()
     let normalized = absolute_path(path)
-    normalized == std.path.normalize(tmp) || normalized == "/tmp"
+    let flavor = std.path.host_flavor()
+    let left = normalized_for_compare(normalized, flavor)
+    let right = normalized_for_compare(absolute_path(tmp), flavor)
+    left == right || (flavor == .Posix && normalized == "/tmp") ||
+        std.path.is_root_in(flavor, std.path.normalize_in(flavor, normalized))
 }
 
-fn is_in_temp(path: str) -> bool needs { std.sys.Env } {
-    let tmp = std.path.normalize(temp_directory())
-    let normalized = absolute_path(path)
-    normalized == tmp || normalized.starts_with("${tmp}/") || normalized.starts_with("${tmp}\\") ||
-        normalized == "/tmp" || normalized.starts_with("/tmp/")
+fn is_in_temp(path: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let flavor = std.path.host_flavor()
+    path_is_within(absolute_path(path), absolute_path(temp_directory()), flavor) ||
+        (flavor == .Posix && {
+            let normalized = std.path.normalize_in(flavor, absolute_path(path))
+            normalized == "/tmp" || normalized.starts_with("/tmp/")
+        })
+}
+
+fn path_is_within(path: str, directory: str, flavor: std.path.PathFlavor) -> bool {
+    let normalized = normalized_for_compare(path, flavor)
+    let root = normalized_for_compare(directory, flavor)
+    let separator = if flavor == .Windows { "\\" } else { "/" }
+    normalized == root || normalized.starts_with("${root}${separator}")
 }
 
 fn temp_directory() -> str needs { std.sys.Env } {
+    if is_windows_host() { return std.sys.temp_dir() }
     match std.sys.Env.var("TMPDIR") {
         .Some(path) if !path.is_empty() => return path,
         _ => {}
     }
-    if is_windows_host() {
-        match std.sys.Env.var("TMP") {
-            .Some(path) if !path.is_empty() => return path,
-            _ => {}
-        }
-        match std.sys.Env.var("TEMP") {
-            .Some(path) if !path.is_empty() => return path,
-            _ => {}
-        }
-    }
     "/tmp"
 }
 
-fn absolute_path(path: str) -> str needs { std.sys.Env } {
-    let normalized = std.path.normalize(path)
-    if std.path.is_abs(normalized) { return normalized }
-    let cwd = match std.sys.Env.var("PWD") { .Some(v) if std.path.is_abs(v) => v, _ => "" }
-    if cwd.is_empty() { normalized } else { std.path.normalize(std.path.join(cwd, normalized)) }
+fn normalized_for_compare(path: str, flavor: std.path.PathFlavor) -> str {
+    let normalized = std.path.normalize_in(flavor, path)
+    if flavor == .Windows { std.text.ascii_lower_str(normalized) } else { normalized }
+}
+
+fn absolute_path(path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let flavor = std.path.host_flavor()
+    let cwd = if is_windows_host() {
+        match run_powershell("[Environment]::CurrentDirectory") {
+            .Ok(value) => value,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("trash: cannot determine current directory: $error")
+                ""
+            }
+        }
+    } else {
+        let command = std.sys.command("pwd")
+        try {
+            std.sys.Process.run(command)?.stdout.trim()
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("trash: cannot determine current directory: pwd failed")
+                ""
+            },
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("trash: cannot determine current directory: pwd failed")
+                ""
+            }
+        }
+    }
+    absolute_path_from(path, cwd, flavor)
+}
+
+fn absolute_path_from(path: str, cwd: str, flavor: std.path.PathFlavor) -> str {
+    let normalized = std.path.normalize_in(flavor, path)
+    if std.path.is_abs_in(flavor, normalized) { return normalized }
+    if cwd.is_empty() { normalized }
+    else { std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, normalized)) }
 }
 
 test "parser_preserves_unknown_flags_and_respects_double_dash" {
@@ -913,15 +1010,41 @@ test "windows_recycle_command_quotes_paths_and_selects_file_or_directory_api" {
 test "windows_recycle_management_scripts_encode_and_select_items" {
     assert decode_hex("433A5C666F6F") == "C:\\foo"
     let listing = windows_recycle_list_script()
-    assert listing.contains("System.Recycle.DeletedFrom")
     assert listing.contains("System.Recycle.DateDeleted")
-    assert listing.contains("System.ItemName")
     assert listing.contains("Join-Path")
-    let restore = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", true)
+    let restore = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", true)
     assert restore.contains("InvokeVerb('RESTORE')")
     assert restore.contains("C:\\$$Recycle.Bin\\item")
-    let remove = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", false)
+    assert restore.contains("Test-Path -LiteralPath 'C:\\Users\\Me\\file.txt'")
+    assert restore.contains("Recycle Bin operation did not complete")
+    let remove = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", false)
     assert remove.contains("InvokeVerb('DELETE')")
+    assert listing.contains("$$infoName='$$I' + $$name.Substring(2)")
+    assert listing.contains("GetString($$bytes, 28")
+}
+
+test "trash_item_names_cannot_escape_the_files_directory" {
+    assert safe_trash_item_name("file.txt")
+    assert !safe_trash_item_name("")
+    assert !safe_trash_item_name(".")
+    assert !safe_trash_item_name("..")
+    assert !safe_trash_item_name("../outside")
+    assert !safe_trash_item_name("nested\\outside")
+}
+
+test "windows_temp_path_matching_normalizes_and_checks_boundaries" {
+    let flavor = std.path.PathFlavor.Windows
+    assert path_is_within("C:\\Users\\Me\\Temp\\work\\..\\file.txt", "c:\\users\\me\\temp", flavor)
+    assert !path_is_within("C:\\Users\\Me\\Temp-old\\file.txt", "C:\\Users\\Me\\Temp", flavor)
+    assert !path_is_within("C:\\Users\\Me\\Temp\\..\\outside\\file.txt", "C:\\Users\\Me\\Temp", flavor)
+    assert std.path.is_root_in(flavor, std.path.normalize_in(flavor, "C:\\"))
+}
+
+test "relative_paths_use_the_process_cwd_not_pwd" {
+    let flavor = std.path.PathFlavor.Posix
+    let actual_cwd = "/home/user/project"
+    assert absolute_path_from("relative-review-file", actual_cwd, flavor) == "/home/user/project/relative-review-file"
+    assert absolute_path_from("../file", actual_cwd, flavor) == "/home/user/file"
 }
 
 test "macos_trash_backend_uses_native_file_manager_and_safe_argument_passing" {
@@ -931,22 +1054,9 @@ test "macos_trash_backend_uses_native_file_manager_and_safe_argument_passing" {
     assert script.contains("argv[0]")
 }
 
-test "windows_temp_environment_is_used_for_temp_path_checks" {
-    provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("OS", "Windows_NT")
-        std.sys.Env.Test.set("TMP", "C:\\Users\\Me\\Temp")
-        std.sys.Env.Test.set("PWD", "C:\\Users\\Me\\Temp\\work")
-        assert is_in_temp("C:\\Users\\Me\\Temp\\work\\file.txt")
-        assert is_temp_root("C:\\Users\\Me\\Temp")
-    }
-}
-
-test "temp_paths_are_detected" {
-    provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("TMPDIR", "/tmp")
-        std.sys.Env.Test.set("PWD", "/tmp/work")
-        assert is_in_temp("/tmp/./a/../b")
-        assert is_in_temp("relative-file")
-        assert !is_in_temp("/var/cache/file")
-    }
+test "temp_paths_are_detected_with_normalized_boundaries" {
+    assert path_is_within("/tmp/./a/../b", "/tmp", .Posix)
+    assert !path_is_within("/tmp-old/file", "/tmp", .Posix)
+    assert path_is_within("C:\\Users\\Me\\Temp\\work\\file.txt", "c:\\users\\me\\temp", .Windows)
+    assert !path_is_within("C:\\Users\\Me\\Temp-old\\file.txt", "C:\\Users\\Me\\Temp", .Windows)
 }
