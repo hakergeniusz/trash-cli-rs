@@ -318,10 +318,9 @@ fn windows_recycle_list_script() -> str {
 }
 
 fn windows_recycle_action_script(item_path: str, original: str, restore: bool) -> str {
-    let verb_name = if restore { "Restore" } else { "Delete" }
     let quoted = powershell_literal(item_path)
     let original_quoted = powershell_literal(original)
-    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); $$target=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} } | Select-Object -First 1; if ($$null -eq $$target) { [Console]::Error.WriteLine('Recycle Bin item not found'); exit 1 }; $$verb=$$target.Verbs() | Where-Object { $$_.Name -match '${verb_name}' } | Select-Object -First 1; if ($$null -eq $$verb) { [Console]::Error.WriteLine('Recycle Bin ${verb_name} verb not found'); exit 1 }; $$verb.DoIt(); $$deadline=[datetime]::UtcNow.AddSeconds(5); do { Start-Sleep -Milliseconds 100; $$remaining=$$bin.Items() | Where-Object { $$_.Path -eq ${quoted} }; $$restored=Test-Path -LiteralPath ${original_quoted}; if ($$null -eq $$remaining -and (!${restore} -or $$restored)) { exit 0 } } while ([datetime]::UtcNow -lt $$deadline); [Console]::Error.WriteLine('Recycle Bin operation did not complete'); exit 1"
+    "$$ErrorActionPreference='Stop'; $$itemPath=${quoted}; $$original=${original_quoted}; if (-not (Test-Path -LiteralPath $$itemPath)) { [Console]::Error.WriteLine('Recycle Bin data file not found'); exit 1 }; $$name=[IO.Path]::GetFileName($$itemPath); $$infoPath=Join-Path ([IO.Path]::GetDirectoryName($$itemPath)) ('$$I' + $$name.Substring(2)); if (-not (Test-Path -LiteralPath $$infoPath -PathType Leaf)) { [Console]::Error.WriteLine('Recycle Bin metadata file not found'); exit 1 }; if (${restore}) { if (Test-Path -LiteralPath $$original) { [Console]::Error.WriteLine('Restore destination already exists'); exit 1 }; $$parent=[IO.Path]::GetDirectoryName($$original); if (-not (Test-Path -LiteralPath $$parent -PathType Container)) { [Console]::Error.WriteLine('Restore parent directory not found'); exit 1 }; Move-Item -LiteralPath $$itemPath -Destination $$original; if (Test-Path -LiteralPath $$itemPath) { [Console]::Error.WriteLine('Recycle Bin data file remained after restore'); exit 1 }; Remove-Item -LiteralPath $$infoPath -Force; if (-not (Test-Path -LiteralPath $$original)) { [Console]::Error.WriteLine('Restored file was not found at its original path'); exit 1 } } else { Remove-Item -LiteralPath $$itemPath -Force -Recurse; if (Test-Path -LiteralPath $$itemPath) { [Console]::Error.WriteLine('Recycle Bin data file remained after deletion'); exit 1 }; Remove-Item -LiteralPath $$infoPath -Force; if (Test-Path -LiteralPath $$infoPath) { [Console]::Error.WriteLine('Recycle Bin metadata remained after deletion'); exit 1 } }"
 }
 
 fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process } {
@@ -1014,13 +1013,13 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     assert listing.contains("System.Recycle.DateDeleted")
     assert listing.contains("Join-Path")
     let restore = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", true)
-    assert restore.contains("$$target.Verbs()")
-    assert restore.contains("$$verb.DoIt()")
+    assert restore.contains("Move-Item -LiteralPath $$itemPath -Destination $$original")
+    assert restore.contains("Recycle Bin data file remained after restore")
     assert restore.contains("C:\\$$Recycle.Bin\\item")
-    assert restore.contains("Test-Path -LiteralPath 'C:\\Users\\Me\\file.txt'")
-    assert restore.contains("Recycle Bin operation did not complete")
+    assert restore.contains("Test-Path -LiteralPath $$original")
+    assert restore.contains("Restored file was not found at its original path")
     let remove = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", "C:\\Users\\Me\\file.txt", false)
-    assert remove.contains("$$verb.DoIt()")
+    assert remove.contains("Remove-Item -LiteralPath $$itemPath -Force -Recurse")
     assert listing.contains("$$infoName='$$I' + $$name.Substring(2)")
     assert listing.contains("GetString($$bytes, 28")
     assert listing.contains(".TrimEnd([char]0)")
