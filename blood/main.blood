@@ -396,7 +396,10 @@ fn macos_trash_script() -> str {
 
 fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let original = absolute_path(path)
-    let command = std.sys.command("osascript")
+    let command = std.sys.command("perl")
+    command.args.push("-e")
+    command.args.push("my $$pid=fork(); die 'fork failed' unless defined $$pid; if ($$pid==0) { exec @ARGV; exit 127; } $$SIG{ALRM}=sub { kill 9,$$pid; waitpid($$pid,0); print STDERR 'osascript timed out after 120 seconds'; exit 124; }; alarm 120; waitpid($$pid,0); my $$status=$$?; exit($$status==0 ? 0 : 1);")
+    command.args.push("/usr/bin/osascript")
     command.args.push("-l")
     command.args.push("JavaScript")
     command.args.push("-e")
