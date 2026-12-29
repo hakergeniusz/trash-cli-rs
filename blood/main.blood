@@ -339,8 +339,11 @@ fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process 
     }
 }
 
-fn windows_recycle_action(item_path: str, original: str, restore: bool) -> Result<(), str> needs { std.sys.Process } {
+fn windows_recycle_action(item_path: str, original: str, restore: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let _output = run_powershell(move windows_recycle_action_script(item_path, original, restore))?
+    if restore && !(std.sys.Fs.exists(original) ?? false) {
+        return .Err("PowerShell reported restore success, but '$original' is missing after the process exited")
+    }
     .Ok(())
 }
 
@@ -1020,6 +1023,7 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     assert restore.contains("[IO.File]::Move($$itemPath, $$original)")
     assert restore.contains("[IO.Directory]::Move($$itemPath, $$original)")
     assert restore.contains("restored-path=")
+    assert restore.contains("[IO.Path]::GetFullPath($$original)")
     assert restore.contains("Recycle Bin data file remained after restore")
     assert restore.contains("C:\\$$Recycle.Bin\\item")
     assert restore.contains("Test-Path -LiteralPath $$original")
