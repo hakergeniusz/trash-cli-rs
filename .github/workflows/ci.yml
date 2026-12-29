@@ -267,6 +267,17 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $folder)) { throw "Directory did not re-enter the Recycle Bin (exit $LASTEXITCODE)" }
           & $binary --remove --force $folder
           if ($LASTEXITCODE -ne 0) { throw "Could not permanently remove the Recycle Bin directory (exit $LASTEXITCODE)" }
+          $emptyFixture = Join-Path $scratch "empty-fixture-$env:GITHUB_RUN_ID.txt"
+          Set-Content -LiteralPath $emptyFixture -Value "empty refusal fixture"
+          & $binary $emptyFixture
+          if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $emptyFixture)) { throw "Could not place empty fixture in the Recycle Bin (exit $LASTEXITCODE)" }
+          $emptyOutput = & $binary --empty 2>&1
+          $emptyExit = $LASTEXITCODE
+          if ($emptyExit -eq 0 -or (($emptyOutput -join "`n") -notmatch "refusing to empty the trash without an interactive terminal")) {
+            throw "Windows --empty did not refuse non-interactive confirmation (exit $emptyExit): $emptyOutput"
+          }
+          & $binary --remove --force $emptyFixture
+          if ($LASTEXITCODE -ne 0) { throw "Could not clean up the empty refusal fixture (exit $LASTEXITCODE)" }
           Remove-Item -LiteralPath $scratch -Recurse -Force
 
       - name: Package Windows release asset
