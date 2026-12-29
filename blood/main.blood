@@ -308,7 +308,7 @@ fn decode_hex(encoded: str) -> str {
 }
 
 fn windows_recycle_list_script() -> str {
-    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); foreach ($$item in $$bin.Items()) { $$original=$$item.ExtendedProperty('System.Recycle.DeletedFrom'); if ([string]::IsNullOrWhiteSpace($$original)) { continue }; $$date=$$item.ExtendedProperty('System.Recycle.DateDeleted'); $$stamp='unknown'; if ($$date) { $$stamp=([datetime]$$date).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) }; $$itemHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$item.Path)).Replace('-', ''); $$originalHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$original)).Replace('-', ''); [Console]::Out.WriteLine(\"$$itemHex|$$originalHex|$$stamp\") }"
+    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); foreach ($$item in $$bin.Items()) { $$location=$$item.ExtendedProperty('System.Recycle.DeletedFrom'); if ([string]::IsNullOrWhiteSpace($$location)) { continue }; $$original=Join-Path ([string]$$location) ([string]$$item.Name); $$date=$$item.ExtendedProperty('System.Recycle.DateDeleted'); $$stamp='unknown'; if ($$date) { $$stamp=([datetime]$$date).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) }; $$itemHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$item.Path)).Replace('-', ''); $$originalHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$original)).Replace('-', ''); [Console]::Out.WriteLine(\"$$itemHex|$$originalHex|$$stamp\") }"
 }
 
 fn windows_recycle_action_script(item_path: str, restore: bool) -> str {
@@ -915,6 +915,7 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     let listing = windows_recycle_list_script()
     assert listing.contains("System.Recycle.DeletedFrom")
     assert listing.contains("System.Recycle.DateDeleted")
+    assert listing.contains("Join-Path")
     let restore = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", true)
     assert restore.contains("InvokeVerb('RESTORE')")
     assert restore.contains("C:\\$$Recycle.Bin\\item")
