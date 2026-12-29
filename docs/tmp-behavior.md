@@ -2,41 +2,29 @@
 
 ## Rule
 
-By default, an operand whose path is inside the system temporary directory is
-**permanently deleted** instead of being moved to the trash.
-
-Rationale: files in `/tmp` are already disposable and are cleaned by the OS.
-Moving them to the trash only consumes trash quota and leaves recoverable
-copies of data the user considered temporary.
-
-The system temp directory is discovered from `std::env::temp_dir()` (`/tmp` on
-Linux); the literal `/tmp` path is also recognized on Unix. Paths are made
-absolute and normalized (`.` and `..` resolved) before the check, but symlinks
-are not followed, so removal always acts on the operand itself.
+Paths under `TMPDIR` (default `/tmp`) and the literal `/tmp` are permanently
+removed unless `--trash-tmp` is supplied. Paths are lexically normalized first,
+so `.` and `..` are handled. Symlinks are not resolved for removal.
 
 ## Opting out
 
-```bash
+```sh
 trash --trash-tmp /tmp/notes.txt
 ```
 
-With `--trash-tmp`, every operand is moved to the trash, including ones under
-`/tmp`. Note that trashing a file across filesystems may store it in a
-per-mount trash directory such as `/tmp/.Trash-$UID` rather than under
-`XDG_DATA_HOME`.
+This asks GIO to move the path to trash. GIO can reject a temporary filesystem
+that has no usable FreeDesktop trash.
 
 ## Safety
 
-- Removing the temp directory root itself (`/tmp`) is refused by default,
-  exactly like removing `/`. Use `--no-preserve-root` to override.
-- All `rm` options (`-i`, `-I`, `-f`, `-v`, `-r`, `-d`) apply to both backends.
-  A prompt does not promise recoverability; it only asks for confirmation.
-- Directories are removed with `remove_dir_all`; files and symlinks with
-  `remove_file`. A symlink to a directory is unlinked, not followed.
+- The temporary-directory root and `/` are refused by default.
+- `--no-preserve-root` disables that protection.
+- `-i`, `-I`, `-f`, `-v`, `-r`, and `-d` apply to either backend.
+- A symlink to a directory is removed as a symlink, not traversed.
 
 ## Verbose output
 
-`-v` prints which backend was used so the behavior is visible:
+`-v` identifies the selected backend:
 
 ```text
 trashed '/home/user/notes.txt'

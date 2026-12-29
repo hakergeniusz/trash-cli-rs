@@ -1,82 +1,57 @@
 # rm Option Compatibility
 
-This fork implements `rm` option semantics instead of ignoring them. The
-underlying action is still "move to trash" for paths outside the temp
-directory; see [tmp-behavior.md](tmp-behavior.md) for the /tmp rule.
+The Blood CLI implements the options listed here for the Linux build. The
+default action is recoverable removal outside the temporary directory and
+permanent removal inside it. See [tmp-behavior.md](tmp-behavior.md).
 
-## Scope
+## Parsing
 
-- Primary use case: aliases such as `alias rm="trash"`.
-- Primary action: move the given paths to the system trash.
-- Parsing rule: options are parsed before an exact `--`; afterwards every
-  argument is a literal operand.
-- Safety rule: unknown dashed arguments are not silently swallowed; they are
-  treated as operands, so a typo cannot discard a real file name.
-- Diagnostics rule: errors use `trash`-prefixed wording such as
-  `trash: <path>: No such file or directory`.
+- Arguments before `--` are checked for recognized options.
+- Arguments after `--` are literal operands.
+- Known short options can be clustered, for example `-rfv`.
+- An unrecognized dashed token is kept as a literal operand.
+- `-f`, `-i`, `-I`, and `--interactive=WHEN` use last-option-wins prompting.
+  `-f` also ignores missing operands.
 
-## Implemented short options
+## Options
 
-| Option | rm meaning | Behavior here |
-| ------ | ---------- | ------------- |
-| `-f` | Force; ignore missing operands, never prompt | Missing operands are skipped silently; sets prompting to "never" unless a later prompt option overrides it. |
-| `-i` | Prompt before every removal | Prints `trash: remove <kind> '<path>'? `; only `y`/`Y` answers accept. |
-| `-I` | Prompt once for recursive removals or >3 operands | Single confirmation for the whole command; declining removes nothing. |
-| `-r`, `-R` | Recursive removal | Directories and their contents may be removed (trashed or deleted). |
-| `-d` | Remove empty directories | An empty directory may be removed; a non-empty one yields `Directory not empty`. |
-| `-v` | Verbose | Prints `trashed '<path>'` or `removed '<path>'` per operand. |
-| `-x` | Do not cross mount points (BSD) | Accepted; no effect on single-path operations. |
-| `-P` | Backward-compatible no-op (macOS) | Accepted no-op. |
-| `-h`, `-V` | Help, version | Show help / version. |
-
-Without `-r`, `-R`, or `-d`, a directory operand fails with `Is a directory`,
-matching `rm`.
-
-## Implemented long options
-
-| Option | Behavior here |
-| ------ | ------------- |
-| `--force` | Same as `-f`. |
-| `--recursive` | Same as `-r`. |
-| `--dir` | Same as `-d`. |
-| `--verbose` | Same as `-v`. |
-| `--one-file-system` | Same as `-x`; accepted with no effect for single paths. |
-| `--interactive` | Same as `-i`. |
-| `--interactive=always` | Same as `-i`. |
+| Option | Behavior |
+| --- | --- |
+| `-f`, `--force` | Ignore missing paths and skip prompts unless a later prompt option overrides it. |
+| `-i` | Prompt before each operand. |
+| `-I` | Prompt once for recursive removal or more than three operands. |
+| `--interactive`, `--interactive=always` | Same as `-i`. |
 | `--interactive=once` | Same as `-I`. |
-| `--interactive=never` | Never prompt; unlike `-f`, missing operands still error. |
-| `--preserve-root` | Refuse to remove `/` or the temp directory root (default). |
-| `--preserve-root=all` | Same as `--preserve-root`. |
-| `--no-preserve-root` | Allow removing `/` or the temp directory root. |
-| `--trash-tmp` | Fork-specific: trash /tmp paths instead of deleting them. |
-| `--help`, `--version` | Show help / version. |
+| `--interactive=never` | Disable prompts without ignoring missing operands. |
+| `-r`, `-R`, `--recursive` | Allow directory trees. |
+| `-d`, `--dir` | Allow empty directories only. |
+| `-v`, `--verbose` | Print which removal backend was used. |
+| `-x`, `--one-file-system` | Accepted; no extra traversal policy is applied. |
+| `-P` | Accepted no-op. |
+| `--preserve-root`, `--preserve-root=all` | Refuse `/` and the temporary-directory root. |
+| `--no-preserve-root` | Disable root protection. |
+| `--trash-tmp` | Ask GIO to trash paths under the temporary directory. |
+| `--list` | List discovered trash entries, newest first. |
+| `--restore PATTERN...` | Restore matching entries without intentionally replacing an existing path. |
+| `--remove PATTERN...` | Permanently remove matching entries; prompts on a terminal unless forced. |
+| `--empty` | Permanently remove discovered entries after terminal confirmation. |
+| `--trash-dir DIR` | Restrict management to the specified trash directory. |
 
-## Option precedence
+Without `-r`, `-R`, or `-d`, a directory operand fails with `Is a directory`.
+An empty-directory operation fails if the directory has entries. Errors are
+reported with the `trash:` prefix, and processing continues with later
+operands.
 
-`-f`, `-i`, `-I`, and `--interactive[=WHEN]` behave like GNU rm: **the last one
-specified wins**. For example, `trash -i -f file` is silent, while
-`trash -f -i file` prompts. `-f` always sets the "ignore missing operands"
-behavior regardless of what follows.
+## Patterns
 
-## Short-option clusters
+Management patterns support `*` and `?` and are compared with the original path
+and item name. A pattern without wildcards can also match an original path
+prefix.
 
-A token like `-rfv` is split into its letters. If every letter is a known short
-option, all of them are applied. If any letter is unknown, the whole token is
-treated as a literal operand (e.g. `-rW`).
+## Known compatibility limits
 
-## Leading-dash filenames
-
-```bash
-trash -- -rf
-trash ./-rf
-```
-
-Quoting is not enough: the shell removes quotes before constructing `argv`.
-
-## Non-goals
-
-- Secure overwrite / shredding (`shred`-style behavior).
-- Whiteout undelete behavior.
-- Per-entry recursive walking with separate logic for each nested path; a
-  directory is handed to the trash backend or removed as a tree.
-- Full `--one-file-system` traversal control.
+- Non-UTF-8 Unix paths are not supported by this Blood version.
+- `gio trash` determines whether a filesystem has a usable trash location.
+- Restore checks for a destination collision before renaming; this is not an
+  atomic no-replace operation.
+- Windows and macOS are not supported.
