@@ -168,11 +168,11 @@ jobs:
       - name: Install Blood
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1" -OutFile $installer
           $installRoot = Join-Path $env:RUNNER_TEMP "blood"
           & $installer -Version 0.0.26 -InstallRoot $installRoot -NoPathUpdate -SkipDoctor
-          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed ($LASTEXITCODE)" }
           "$installRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Initialize MSVC environment
