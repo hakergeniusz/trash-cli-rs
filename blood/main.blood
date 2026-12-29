@@ -314,7 +314,7 @@ fn safe_trash_item_name(name: str) -> bool {
 }
 
 fn windows_recycle_list_script() -> str {
-    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); foreach ($$item in $$bin.Items()) { $$itemPath=[string]$$item.Path; $$name=[IO.Path]::GetFileName($$itemPath); if ($$name.Length -lt 3 -or $$name.Substring(0, 2) -ne '$$R') { continue }; $$infoName='$$I' + $$name.Substring(2); $$infoPath=Join-Path ([IO.Path]::GetDirectoryName($$itemPath)) $$infoName; if (-not (Test-Path -LiteralPath $$infoPath -PathType Leaf)) { continue }; $$bytes=[IO.File]::ReadAllBytes($$infoPath); if ($$bytes.Length -lt 26) { continue }; $$version=[BitConverter]::ToUInt64($$bytes, 0); if ($$version -eq 2) { $$chars=[BitConverter]::ToUInt32($$bytes, 24); if ($$chars -eq 0 -or $$chars -gt [math]::Floor(($$bytes.Length - 28) / 2)) { continue }; $$original=[Text.Encoding]::Unicode.GetString($$bytes, 28, [int]($$chars * 2)) } elseif ($$version -eq 1) { $$original=[Text.Encoding]::Unicode.GetString($$bytes, 24, $$bytes.Length - 24).TrimEnd([char]0) } else { continue }; if ([string]::IsNullOrWhiteSpace($$original)) { continue }; $$date=$$item.ExtendedProperty('System.Recycle.DateDeleted'); $$stamp='unknown'; if ($$date) { $$stamp=([datetime]$$date).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) }; $$itemHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($$itemPath)).Replace('-', ''); $$originalHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$original)).Replace('-', ''); [Console]::Out.WriteLine(\"$$itemHex|$$originalHex|$$stamp\") }"
+    "$$ErrorActionPreference='Stop'; $$shell=New-Object -ComObject Shell.Application; $$bin=$$shell.Namespace(10); foreach ($$item in $$bin.Items()) { $$itemPath=[string]$$item.Path; $$name=[IO.Path]::GetFileName($$itemPath); if ($$name.Length -lt 3 -or $$name.Substring(0, 2) -ne '$$R') { continue }; $$infoName='$$I' + $$name.Substring(2); $$infoPath=Join-Path ([IO.Path]::GetDirectoryName($$itemPath)) $$infoName; if (-not (Test-Path -LiteralPath $$infoPath -PathType Leaf)) { continue }; $$bytes=[IO.File]::ReadAllBytes($$infoPath); if ($$bytes.Length -lt 26) { continue }; $$version=[BitConverter]::ToUInt64($$bytes, 0); if ($$version -eq 2) { $$chars=[BitConverter]::ToUInt32($$bytes, 24); if ($$chars -eq 0 -or $$chars -gt [math]::Floor(($$bytes.Length - 28) / 2)) { continue }; $$original=[Text.Encoding]::Unicode.GetString($$bytes, 28, [int]($$chars * 2)).TrimEnd([char]0) } elseif ($$version -eq 1) { $$original=[Text.Encoding]::Unicode.GetString($$bytes, 24, $$bytes.Length - 24).TrimEnd([char]0) } else { continue }; if ([string]::IsNullOrWhiteSpace($$original)) { continue }; $$date=$$item.ExtendedProperty('System.Recycle.DateDeleted'); $$stamp='unknown'; if ($$date) { $$stamp=([datetime]$$date).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) }; $$itemHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$itemPath)).Replace('-', ''); $$originalHex=[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes([string]$$original)).Replace('-', ''); [Console]::Out.WriteLine(\"$$itemHex|$$originalHex|$$stamp\") }"
 }
 
 fn windows_recycle_action_script(item_path: str, original: str, restore: bool) -> str {
@@ -412,10 +412,10 @@ fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.F
     let registry = macos_registry_path()
     if registry.is_empty() { return .Err("HOME is not set; cannot record the original path") }
     let parent = std.path.parent(registry) ?? return .Err("cannot determine macOS trash metadata directory")
-    try { std.sys.Fs.make_dir_all(parent)? } catch { e => return .Err("$e") }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => return .Err("could not create macOS trash metadata directory: $e") }
     let old = if std.sys.Fs.exists(registry) ?? false {
         try { std.sys.Fs.read_text(registry)? } catch {
-            std.sys.IoError { .. } => return .Err("could not read macOS trash metadata"),
+            std.sys.IoError { .. } => return .Err("could not read macOS trash metadata registry"),
             std.Malformed { .. } => return .Err("macOS trash metadata is not valid UTF-8")
         }
     } else {
@@ -424,7 +424,7 @@ fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.F
     let deleted = deletion_timestamp()
     let record = "${encode_hex(trashed_path)}|${encode_hex(original)}|${deleted}\n"
     let bytes = std.bytes.of_str("${old}${record}")
-    try { std.sys.Fs.write_atomic(registry, bytes)? } catch { e => return .Err("$e") }
+    try { std.sys.Fs.write_atomic(registry, bytes)? } catch { e => return .Err("could not write macOS trash metadata registry: $e") }
     .Ok(())
 }
 
@@ -1021,6 +1021,7 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     assert remove.contains("InvokeVerb('DELETE')")
     assert listing.contains("$$infoName='$$I' + $$name.Substring(2)")
     assert listing.contains("GetString($$bytes, 28")
+    assert listing.contains(".TrimEnd([char]0)")
 }
 
 test "trash_item_names_cannot_escape_the_files_directory" {
