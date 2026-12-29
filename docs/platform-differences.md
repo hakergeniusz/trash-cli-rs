@@ -28,13 +28,16 @@ after the normal interactive confirmation. The Windows GitHub Actions job
 includes file and directory trash/list/restore/remove smoke coverage, but has
 not yet run successfully, so Windows is not yet a verified supported platform.
 
-macOS is not supported by this Blood release. A native macOS trash backend and
-platform CI coverage are still needed.
+macOS uses Foundation's native FileManager trash operation through the system
+JavaScript for Automation bridge. The CLI records original and resulting paths
+in its per-user Application Support directory so its list, restore, remove, and
+empty modes can manage its own trashed items. The macOS arm64 workflow includes
+native list/restore/empty smoke coverage, but has not yet run successfully, so
+macOS is not yet a verified supported platform.
 
 ## Verification
 
 The workflow builds and tests on native Linux x86-64 and arm64 runners. The
 package uses the same GIO trash backend and FreeDesktop metadata management on
 both architectures. Do not describe arm64 as verified until its CI job is
-green, or Windows as supported until its CI job is green. macOS remains
-unsupported until it has a native backend and CI coverage.
+green, or Windows/macOS as supported until their CI jobs are green.

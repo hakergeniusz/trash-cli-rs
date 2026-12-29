@@ -242,6 +242,7 @@ fn uid_string() -> str needs { std.sys.Env, std.sys.Process } {
 
 fn scan_trash(opts: Options) -> Vec<TrashItem> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if is_windows_host() { return windows_scan_trash() }
+    if is_macos_host() { return macos_scan_trash() }
     let items: Vec<TrashItem> = []
     for dir in trash_dirs(opts) {
         let info_dir = std.path.join(dir, "info")
@@ -333,6 +334,108 @@ fn run_powershell(move script: str) -> Result<str, str> needs { std.sys.Process 
 
 fn windows_recycle_action(item_path: str, restore: bool) -> Result<(), str> needs { std.sys.Process } {
     let _output = run_powershell(move windows_recycle_action_script(item_path, restore))?
+    .Ok(())
+}
+
+fn is_macos_host() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/System/Library/CoreServices/SystemVersion.plist") ?? false
+}
+
+fn macos_registry_path() -> str needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") { .Some(path) => path, .None => "" }
+    if home.is_empty() { return "" }
+    std.path.join(home, "Library/Application Support/trash-cli-rs/items")
+}
+
+fn macos_scan_trash() -> Vec<TrashItem> needs { std.sys.Env, std.sys.Fs } {
+    let items: Vec<TrashItem> = []
+    let registry = macos_registry_path()
+    if registry.is_empty() { return items }
+    let text = try { std.sys.Fs.read_text(registry)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return items
+    }
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let fields = line.split("|")
+        if fields.len() != 3u64 { continue }
+        let item_path = decode_hex(fields[0u64])
+        let original = decode_hex(fields[1u64])
+        if item_path.is_empty() || original.is_empty() { continue }
+        if !(std.sys.Fs.exists(item_path) ?? false) { continue }
+        items.push(TrashItem {
+            files_dir: "",
+            item_name: item_path,
+            info_path: registry.clone(),
+            original,
+            deleted: fields[2u64].clone()
+        })
+    }
+    items
+}
+
+fn encode_hex(value: str) -> str {
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    let output = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(value) {
+        output.push_byte(digits[byte / 16u8])
+        output.push_byte(digits[byte % 16u8])
+    }
+    output.to_str() ?? ""
+}
+
+fn macos_trash_script() -> str {
+    "function run(argv) { ObjC.import('Foundation'); const manager = $.NSFileManager.defaultManager; const source = $.NSURL.fileURLWithPath(argv[0]); const result = Ref(); const error = Ref(); const ok = manager.trashItemAtURLResultingItemURLError(source, result, error); if (!ok) { throw ObjC.unwrap(error[0].localizedDescription); } return ObjC.unwrap(result[0].path); }"
+}
+
+fn macos_trash_path(path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let command = std.sys.command("osascript")
+    command.args.push("-l")
+    command.args.push("JavaScript")
+    command.args.push("-e")
+    command.args.push(macos_trash_script())
+    command.args.push(path.clone())
+    let trashed_path = try { std.sys.Process.run(command)?.stdout.trim() } catch {
+        std.sys.IoError { .. } => return .Err("could not run osascript"),
+        std.sys.Nonzero { output } => {
+            return .Err(if output.stderr.is_empty() { output.stdout.trim() } else { output.stderr.trim() })
+        }
+    }
+    if trashed_path.is_empty() { return .Err("macOS did not return the trashed item path") }
+    let registry = macos_registry_path()
+    if registry.is_empty() { return .Err("HOME is not set; cannot record the original path") }
+    let parent = std.path.parent(registry) ?? return .Err("cannot determine macOS trash metadata directory")
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => return .Err("$e") }
+    let old = if std.sys.Fs.exists(registry) ?? false {
+        try { std.sys.Fs.read_text(registry)? } catch {
+            std.sys.IoError { .. } => return .Err("could not read macOS trash metadata"),
+            std.Malformed { .. } => return .Err("macOS trash metadata is not valid UTF-8")
+        }
+    } else {
+        ""
+    }
+    let record = "${encode_hex(trashed_path)}|${encode_hex(path)}|unknown\n"
+    let bytes = std.bytes.of_str("${old}${record}")
+    try { std.sys.Fs.write_atomic(registry, bytes)? } catch { e => return .Err("$e") }
+    .Ok(())
+}
+
+fn macos_remove_registry_item(item_path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let registry = macos_registry_path()
+    if registry.is_empty() { return .Err("HOME is not set; cannot update macOS trash metadata") }
+    let text = try { std.sys.Fs.read_text(registry)? } catch {
+        std.sys.IoError { .. } => return .Ok(()),
+        std.Malformed { .. } => return .Err("macOS trash metadata is not valid UTF-8")
+    }
+    let kept = ""
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let fields = line.split("|")
+        if fields.len() == 3u64 && decode_hex(fields[0u64]) != item_path {
+            kept.push("${line}\n")
+        }
+    }
+    let bytes = std.bytes.of_str(kept)
+    try { std.sys.Fs.write_atomic(registry, bytes)? } catch { e => return .Err("$e") }
     .Ok(())
 }
 
@@ -442,7 +545,7 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
             }
             continue
         }
-        let item_path = std.path.join(item.files_dir, item.item_name)
+        let item_path = trash_item_path(item)
         if restore {
             let destination_exists = try { std.sys.Fs.lstat(item.original)?; true } catch {
                 std.sys.IoError { kind: .NotFound, .. } => false,
@@ -469,7 +572,7 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
                         std.sys.Stdio.eprintln("trash: cannot restore '${item.original}'")
                         failed = true
                     } else {
-                        let _cleanup_ok = try { std.sys.Fs.remove(item.info_path)?; true } catch { std.sys.IoError { .. } => false }
+                        let _cleanup_ok = remove_trash_metadata(item).is_ok()
                         std.sys.Stdio.write_out("restored '${item.original}'\n") ?? {}
                     }
                 }
@@ -478,7 +581,7 @@ fn manage_patterns(opts: Options, restore: bool) -> u8 needs { std.sys.Fs, std.s
             let meta = try { std.sys.Fs.lstat(item_path)? } catch { std.sys.IoError { .. } => continue }
             let result = if meta.kind == .Dir { remove_tree(item_path) } else { remove_path(item_path) }
             if result.is_err() { failed = true } else {
-                let _cleanup_ok = try { std.sys.Fs.remove(item.info_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _cleanup_ok = remove_trash_metadata(item).is_ok()
                 removed += 1u64
             }
         }
@@ -517,13 +620,13 @@ fn empty_trash(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             }
             continue
         }
-        let item_path = std.path.join(item.files_dir, item.item_name)
+        let item_path = trash_item_path(item)
         let meta = try { std.sys.Fs.lstat(item_path)? } catch {
             std.sys.IoError { .. } => { failed = true; continue }
         }
         let result = if meta.kind == .Dir { remove_tree(item_path) } else { remove_path(item_path) }
         if result.is_err() { failed = true } else {
-            let _cleanup_ok = try { std.sys.Fs.remove(item.info_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _cleanup_ok = remove_trash_metadata(item).is_ok()
         }
     }
     if failed { return 1u8 }
@@ -536,6 +639,21 @@ fn item_matches(pattern: str, item: TrashItem) -> bool {
         (!pattern.contains("*") && !pattern.contains("?") &&
             (item.original == pattern || item.original.starts_with("${pattern}/") ||
                 item.item_name == pattern || item.original.ends_with("/${pattern}")))
+}
+
+fn trash_item_path(item: TrashItem) -> str {
+    if item.files_dir.is_empty() { item.item_name.clone() }
+    else { std.path.join(item.files_dir, item.item_name) }
+}
+
+fn remove_trash_metadata(item: TrashItem) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if item.files_dir.is_empty() {
+        return macos_remove_registry_item(item.item_name)
+    }
+    try { std.sys.Fs.remove(item.info_path)? } catch {
+        std.sys.IoError { .. } => return .Err("could not remove trash metadata")
+    }
+    .Ok(())
 }
 
 fn glob_match(pattern: str, text: str) -> bool {
@@ -620,7 +738,8 @@ fn remove_one(path: str, opts: Options) -> Result<(), str> needs { std.sys.Fs, s
     .Ok(())
 }
 
-fn trash_path(path: str, is_dir: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+fn trash_path(path: str, is_dir: bool) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if is_macos_host() { return macos_trash_path(path) }
     let cmd = if is_windows_host() {
         let windows = std.sys.command("powershell.exe")
         windows.args.push("-NoLogo")
@@ -801,6 +920,13 @@ test "windows_recycle_management_scripts_encode_and_select_items" {
     assert restore.contains("C:\\$$Recycle.Bin\\item")
     let remove = windows_recycle_action_script("C:\\$$Recycle.Bin\\item", false)
     assert remove.contains("InvokeVerb('DELETE')")
+}
+
+test "macos_trash_backend_uses_native_file_manager_and_safe_argument_passing" {
+    assert encode_hex("C:\\Users\\Me\\it's.txt") == "433A5C55736572735C4D655C697427732E747874"
+    let script = macos_trash_script()
+    assert script.contains("trashItemAtURLResultingItemURLError")
+    assert script.contains("argv[0]")
 }
 
 test "windows_temp_environment_is_used_for_temp_path_checks" {
